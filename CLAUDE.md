@@ -103,7 +103,10 @@ Data flows one way: `config::Settings` → `repo::load(path, &View)` → `App` �
   to the first (`diff_order`). `dr` compares two ranges (`range_diff`, `git range-diff`, always
   through git): the selected rows split into runs of adjacent rows (`App::selected_runs`), each
   `BOTTOM^..TOP` (one commit `C^!`), or one run and the cursor's commit; `dd` does the same for two
-  runs when one is longer than a commit. Linked worktrees at the commit are entries of their own
+  runs when one is longer than a commit. git's output is split into `RangePair`s at the lines
+  that start at the left edge (full ids from `--abbrev=40`); ranges open `app::RangeList`, one
+  pair a line side by side, and Enter shows a `!` pair's own part in the pager over it (`q` goes
+  back), or the commit of a pair with one side; two single commits go straight to the pager. Linked worktrees at the commit are entries of their own
   (`Deletion::Worktree`, `git worktree remove --force`); a branch checked out in one goes only
   with it, so ticking the branch ticks the worktree and unticking the worktree unticks the branch,
   and worktrees are removed first. Ticked worktrees bring a second question; uncommitted tracked

@@ -301,7 +301,14 @@ fn run_command(
                 ops::range_diff(path, old, new, app.width)
             });
             match shown {
-                Ok((title, text)) => app.pager = Some(app::Pager::new(title, ansi::to_lines(&text))),
+                // Two single commits: what differs, straight away.
+                Ok(diff) if first.0 == first.1 && second.0 == second.1 => {
+                    app.pager = Some(app::Pager::new(diff.title, ansi::to_lines(&diff.text)))
+                }
+                Ok(diff) if diff.pairs.is_empty() => {
+                    app.message = Some("git range-diff found no commits to compare (it leaves merges out)".into())
+                }
+                Ok(diff) => app.ranges = Some(app::RangeList::new(diff.title, diff.pairs)),
                 Err(e) => app.message = Some(format!("{e:#}")),
             }
         }

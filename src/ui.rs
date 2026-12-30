@@ -6,8 +6,8 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 
-use crate::app::{App, DeleteDialog, Dialog, HELP, Pick, Prompt, PromptKind, Setting};
-use crate::ops::{Deletion, DiffTool};
+use crate::app::{App, DeleteDialog, Dialog, HELP, Pick, Prompt, PromptKind, RangeList, Setting};
+use crate::ops::{Deletion, DiffTool, RangeCommit, RangePair};
 use crate::matcher;
 use crate::repo::{MergeKind, RefKind};
 
@@ -53,6 +53,12 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         let pad = (status.width as usize).saturating_sub(info.chars().count() + hint.len());
         let style = Style::new().fg(Color::Black).bg(Color::Gray);
         frame.render_widget(Line::styled(format!("{info}{}{hint}", " ".repeat(pad)), style), status);
+        return;
+    }
+    if let Some(ranges) = &mut app.ranges {
+        // The range-diff's pairs, like the pager, over the whole window.
+        let area = Rect { x: gutter.x, width: gutter.width + list.width, ..list };
+        draw_ranges(frame, ranges, area, status);
         return;
     }
 
@@ -123,6 +129,68 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if let Some(cursor) = app.settings {
         draw_settings(frame, app, cursor);
     }
+}
+
+/// The range-diff's pairs, one line each, old and new side by side, the cursor's highlighted;
+/// the status line counts each kind.
+fn draw_ranges(frame: &mut Frame, ranges: &mut RangeList, area: Rect, status: Rect) {
+    ranges.clamp(area.height as usize);
+    let lines: Vec<Line> = ranges
+        .pairs
+        .iter()
+        .enumerate()
+        .skip(ranges.offset)
+        .take(area.height as usize)
+        .map(|(i, pair)| {
+            let line = range_line(pair, area.width as usize);
+            if i == ranges.cursor { line.style(Style::new().bg(CURSOR_BG)) } else { line }
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines), area);
+    let count = |mark| ranges.pairs.iter().filter(|p| p.mark == mark).count();
+    let info = format!(
+        " {}  = {}  ! {}  < {}  > {}",
+        ranges.title,
+        count('='),
+        count('!'),
+        count('<'),
+        count('>')
+    );
+    let hint = "j k move  Enter show  q close ";
+    let pad = (status.width as usize).saturating_sub(info.chars().count() + hint.len());
+    let style = Style::new().fg(Color::Black).bg(Color::Gray);
+    frame.render_widget(Line::styled(format!("{info}{}{hint}", " ".repeat(pad)), style), status);
+}
+
+/// A range-diff pair in `width` columns: the old commit, the mark (`=` same, `!` changed, `<`
+/// only old, `>` only new), the new commit; each side its number, short id and subject.
+fn range_line(pair: &RangePair, width: usize) -> Line<'static> {
+    let side_width = width.saturating_sub(5) / 2;
+    let quiet = pair.mark == '=';
+    let side = |commit: &Option<RangeCommit>| -> Vec<Span<'static>> {
+        let Some(c) = commit else {
+            return vec![Span::styled(format!("{:<side_width$}", "  -  -------"), Style::new().fg(Color::DarkGray))];
+        };
+        let head = format!("{:>3}  {}  ", c.number, crate::repo::short(c.oid));
+        let room = side_width.saturating_sub(head.chars().count());
+        let subject: String = c.subject.chars().take(room).collect();
+        let pad = room - subject.chars().count();
+        vec![
+            Span::styled(format!("{:>3}  ", c.number), Style::new().fg(Color::DarkGray)),
+            Span::styled(format!("{}  ", crate::repo::short(c.oid)), Style::new().fg(Color::Yellow)),
+            Span::styled(subject + &" ".repeat(pad), if quiet { Style::new().fg(Color::Gray) } else { Style::new() }),
+        ]
+    };
+    let mark_style = match pair.mark {
+        '!' => Style::new().fg(Color::Yellow),
+        '<' => Style::new().fg(Color::Red),
+        '>' => Style::new().fg(Color::Green),
+        _ => Style::new().fg(Color::DarkGray),
+    };
+    let mut spans = side(&pair.old);
+    spans.push(Span::styled(format!("  {}  ", pair.mark), mark_style.add_modifier(Modifier::BOLD)));
+    spans.extend(side(&pair.new));
+    Line::from(spans)
 }
 
 /// The settings dialog (`ss`): each setting's key, name and value, the cursor on one.
@@ -722,6 +790,17 @@ mod tests {
         a.prefix = Some('s');
         let shown = text(&status_line(&a, 200));
         assert!(shown.contains("o topo  d hide  t diffnav  p off  r off  w off  h hide (none set)  s all"), "{shown}");
+    }
+
+    #[test]
+    fn range_pairs_side_by_side() {
+        let id = git2::Oid::from_bytes(&[7; 20]).unwrap();
+        let side = |n, subject: &str| Some(RangeCommit { number: n, oid: id, subject: subject.into() });
+        let line = |old, mark, new| text(&range_line(&RangePair { old, new, mark, text: String::new() }, 45));
+        let both = line(side(1, "a long subject that will not fit"), '!', side(12, "short"));
+        assert_eq!(both, "  1  0707070  a long  !   12  0707070  short ");
+        assert_eq!(line(None, '>', side(2, "new")), "  -  -------          >    2  0707070  new   ");
+        assert_eq!(both.chars().count(), 5 + 2 * 20, "each side gets half of what the mark leaves");
     }
 
     #[test]

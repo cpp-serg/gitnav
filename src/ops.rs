@@ -273,15 +273,43 @@ pub fn resolution(path: &Path, merge: git2::Oid, tool: DiffTool, width: usize) -
     Ok(Some(format!("{header}\n{resolution}")))
 }
 
+/// A commit as one side of a `RangePair`: its place in its range (from 1), its id, its subject.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RangeCommit {
+    pub number: usize,
+    pub oid: git2::Oid,
+    pub subject: String,
+}
+
+/// One line of `git range-diff`: a commit of the old range and its match in the new one, or a
+/// commit on one side only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RangePair {
+    pub old: Option<RangeCommit>,
+    pub new: Option<RangeCommit>,
+    /// `=` the same change, `!` changed, `<` only in the old range, `>` only in the new one.
+    pub mark: char,
+    /// The pair's part of git's output, coloured: its line and, for `!`, what differs.
+    pub text: String,
+}
+
+/// What `range_diff` gives: a title, git's whole output, coloured, and the pairs in it.
+pub struct RangeDiff {
+    pub title: String,
+    pub text: String,
+    pub pairs: Vec<RangePair>,
+}
+
 /// `dr`: the commits of range `new` against those of range `old` (`git range-diff`), each given
-/// as its top and bottom commit; with its title. A range is `BOTTOM^..TOP`, everything TOP
-/// reaches that BOTTOM's first parent does not, so BOTTOM must be TOP or one of its ancestors;
-/// one commit is `C^!`, which a root commit cannot be. Coloured text `width` wide, through git:
-/// no diff tool reads a diff of diffs. range-diff leaves merges out, so a merge alone is passed
-/// with `--diff-merges` (git 2.48 and later), compared against its first parent. A creation
-/// factor that high pairs commits whatever they are, rather than showing one gone and the
-/// other new when they share little.
-pub fn range_diff(path: &Path, old: (git2::Oid, git2::Oid), new: (git2::Oid, git2::Oid), width: usize) -> Result<(String, String)> {
+/// as its top and bottom commit. A range is `BOTTOM^..TOP`, everything TOP reaches that
+/// BOTTOM's first parent does not, so BOTTOM must be TOP or one of its ancestors; one commit is
+/// `C^!`, which a root commit cannot be. Coloured text `width` wide, through git: no diff tool
+/// reads a diff of diffs. range-diff leaves merges out, so a merge alone is passed with
+/// `--diff-merges` (git 2.48 and later), compared against its first parent. Two single commits
+/// get a creation factor high enough to pair them whatever they are, rather than showing one
+/// gone and the other new when they share little; ranges keep git's own, so that commits that
+/// match nothing show as such.
+pub fn range_diff(path: &Path, old: (git2::Oid, git2::Oid), new: (git2::Oid, git2::Oid), width: usize) -> Result<RangeDiff> {
     let repo = Repository::discover(path)?;
     let mut merge = false;
     let mut spec = |(top, bottom): (git2::Oid, git2::Oid)| -> Result<(String, String)> {
@@ -301,14 +329,18 @@ pub fn range_diff(path: &Path, old: (git2::Oid, git2::Oid), new: (git2::Oid, git
         }
         Ok((format!("{bottom}^..{top}"), format!("{}^..{}", short(bottom), short(top))))
     };
-    let (old, old_short) = spec(old)?;
-    let (new, new_short) = spec(new)?;
+    let (old_spec, old_short) = spec(old)?;
+    let (new_spec, new_short) = spec(new)?;
     let dir = workdir_or_gitdir(path)?;
-    let mut args: Vec<String> = vec!["range-diff".into(), "--creation-factor=1000".into()];
+    // Full ids in each pair's line, to find the commits by.
+    let mut args: Vec<String> = vec!["range-diff".into(), "--abbrev=40".into()];
+    if old.0 == old.1 && new.0 == new.1 {
+        args.push("--creation-factor=1000".into());
+    }
     if merge {
         args.push("--diff-merges=first-parent".into());
     }
-    args.extend([old, new]);
+    args.extend([old_spec, new_spec]);
     let text = render(&dir, args, DiffTool::Git, width).map_err(|e| {
         if merge && format!("{e:#}").contains("diff-merges") {
             anyhow::anyhow!("comparing merges needs git 2.48 or later (git range-diff --diff-merges)")
@@ -316,7 +348,38 @@ pub fn range_diff(path: &Path, old: (git2::Oid, git2::Oid), new: (git2::Oid, git
             e
         }
     })?;
-    Ok((format!("git range-diff {old_short} {new_short}"), text))
+    let pairs = range_pairs(&repo, &text);
+    Ok(RangeDiff { title: format!("git range-diff {old_short} {new_short}"), text, pairs })
+}
+
+/// The pairs in `git range-diff` output: each begins with a line at the left edge,
+/// `1:  <id> ! 2:  <id> subject` (`-:  ------` for a side without a commit); what differs
+/// follows, indented.
+fn range_pairs(repo: &Repository, text: &str) -> Vec<RangePair> {
+    let side = |number: &str, id: &str| -> Option<RangeCommit> {
+        let oid = git2::Oid::from_str(id).ok()?;
+        let commit = repo.find_commit(oid).ok()?;
+        let subject = commit.summary_bytes().map(|s| String::from_utf8_lossy(s).into_owned()).unwrap_or_default();
+        Some(RangeCommit { number: number.strip_suffix(':')?.parse().ok()?, oid, subject })
+    };
+    let mut pairs: Vec<RangePair> = Vec::new();
+    for (raw, line) in text.lines().zip(crate::ansi::to_lines(text)) {
+        let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        let words: Vec<&str> = plain.split_whitespace().take(5).collect();
+        let mark = words.get(2).and_then(|m| m.chars().next()).filter(|m| "=!<>".contains(*m));
+        if let (false, Some(mark), [old_number, old_id, _, new_number, new_id]) = (plain.starts_with(' '), mark, words.as_slice()) {
+            pairs.push(RangePair {
+                old: side(old_number, old_id),
+                new: side(new_number, new_id),
+                mark,
+                text: raw.to_string(),
+            });
+        } else if let Some(pair) = pairs.last_mut() {
+            pair.text.push('\n');
+            pair.text.push_str(raw);
+        }
+    }
+    pairs
 }
 
 /// `change` piped into diffnav, which has the terminal until it quits: run it with the terminal
@@ -888,25 +951,35 @@ mod tests {
             rev("HEAD")
         };
         // The same two commits twice, the second time on another parent, as a rebase leaves
-        // them, and with a line more in g.
-        let (old1, old2) = (commit("f", "x\n"), commit("g", "x\n"));
+        // them, with a line more in g, and a commit more.
+        let g: String = (1..=10).map(|i| format!("line {i}\n")).collect();
+        let (old1, old2) = (commit("f", "x\n"), commit("g", &g));
         git(&mine, &["checkout", "-q", "-b", "again", &base.to_string()]);
         commit("h", "other\n");
-        let (new1, new2) = (commit("f", "x\n"), commit("g", "x\ny\n"));
+        let (new1, new2, new3) = (commit("f", "x\n"), commit("g", &format!("{g}y\n")), commit("k", "more\n"));
         let one = |c| (c, c);
 
-        let (title, text) = range_diff(&mine, (old2, old1), (new2, new1), 100).unwrap();
-        let text = plain(&text);
-        assert_eq!(title, format!("git range-diff {}^..{} {}^..{}", short(old1), short(old2), short(new1), short(new2)));
-        assert!(text.starts_with(&format!("1:  {} = 1:  {} grow f", short(old1), short(new1))), "{text}");
-        assert!(text.contains(&format!("2:  {} ! 2:  {} grow g", short(old2), short(new2))), "{text}");
-        assert!(text.contains("\n    ++y\n"), "the line the new change adds: {text}");
+        let diff = range_diff(&mine, (old2, old1), (new3, new1), 100).unwrap();
+        assert_eq!(diff.title, format!("git range-diff {}^..{} {}^..{}", short(old1), short(old2), short(new1), short(new3)));
+        let side = |number, oid, file: &str| Some(RangeCommit { number, oid, subject: format!("grow {file}") });
+        let pairs: Vec<_> = diff.pairs.iter().map(|p| (p.old.clone(), p.mark, p.new.clone())).collect();
+        assert_eq!(
+            pairs,
+            [(side(1, old1, "f"), '=', side(1, new1, "f")), (side(2, old2, "g"), '!', side(2, new2, "g")), (None, '>', side(3, new3, "k"))]
+        );
+        let changed = plain(&diff.pairs[1].text);
+        assert!(changed.starts_with(&format!("2:  {old2} ! 2:  {new2} grow g\n")), "{changed}");
+        assert!(changed.contains("\n    ++y\n"), "the line the new change adds: {changed}");
+        assert!(!plain(&diff.pairs[0].text).trim_end().contains('\n'), "nothing differs");
 
-        let (title, text) = range_diff(&mine, one(old2), one(new2), 100).unwrap();
-        assert_eq!(title, format!("git range-diff {}^! {}^!", short(old2), short(new2)));
-        assert!(plain(&text).starts_with(&format!("1:  {} ! 1:  {} grow g", short(old2), short(new2))));
+        let diff = range_diff(&mine, one(old2), one(new2), 100).unwrap();
+        assert_eq!(diff.title, format!("git range-diff {}^! {}^!", short(old2), short(new2)));
+        assert!(plain(&diff.text).contains("\n    ++y\n"));
+        assert_eq!(diff.pairs.len(), 1);
+        // Two single commits are paired whatever they share.
+        assert_eq!(range_diff(&mine, one(old1), one(new3), 100).unwrap().pairs[0].mark, '!');
 
-        let fails = |old, new| format!("{:#}", range_diff(&mine, old, new, 100).unwrap_err());
+        let fails = |old, new| format!("{:#}", range_diff(&mine, old, new, 100).err().unwrap());
         assert!(fails(one(base), one(new2)).contains("root commit"));
         assert!(fails((old2, new1), one(new2)).contains("not one range"));
         assert!(fails(one(old2), one(crate::repo::worktree_id())).contains("working tree"));
@@ -918,7 +991,7 @@ mod tests {
             rev("HEAD")
         };
         let (m1, m2) = (merge("m1", old2), merge("m2", new2));
-        let text = plain(&range_diff(&mine, one(m1), one(m2), 100).unwrap().1);
+        let text = plain(&range_diff(&mine, one(m1), one(m2), 100).unwrap().text);
         assert!(text.contains("\n    ++y\n"), "{text}");
     }
 

@@ -34,6 +34,8 @@ pub const HELP: &[(&str, &str)] = &[
     (" ", "two runs of selected rows, one of them longer than a commit: as dr"),
     ("dr", "compare two ranges (git range-diff): two runs of selected rows, or one and the cursor's"),
     (" ", "a run is BOTTOM^..TOP, a single commit C^!; say, a branch before and after a rebase"),
+    (" ", "lists the pairs: = same, ! changed, < only old, > only new; Enter: what differs, or the commit"),
+    (" ", "two single commits: what differs, straight away"),
     ("", "Merges, as worked out for those on screen"),
     ("⊙", "could have been a fast-forward: the merge only shows the branch (--no-ff)"),
     ("⊕", "both sides had changes; exactly what merging them gives"),
@@ -285,6 +287,28 @@ impl Pager {
     }
 }
 
+/// `dr` over ranges: the pairs `git range-diff` found, one line each, over the graph like the
+/// pager; Enter shows a pair.
+pub struct RangeList {
+    pub title: String,
+    pub pairs: Vec<crate::ops::RangePair>,
+    pub cursor: usize,
+    /// First pair on screen, kept so that the cursor stays in view.
+    pub offset: usize,
+}
+
+impl RangeList {
+    pub fn new(title: String, pairs: Vec<crate::ops::RangePair>) -> Self {
+        RangeList { title, pairs, cursor: 0, offset: 0 }
+    }
+
+    /// Scrolls so that the cursor is in a view `height` lines tall.
+    pub fn clamp(&mut self, height: usize) {
+        let height = height.max(1);
+        self.offset = self.offset.min(self.cursor).max((self.cursor + 1).saturating_sub(height));
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PromptKind {
     Search,
@@ -392,6 +416,8 @@ pub struct App {
     pub settings: Option<usize>,
     /// A commit's contents shown over the graph (Enter).
     pub pager: Option<Pager>,
+    /// The pairs of a range-diff (`dr` over ranges), under the pager.
+    pub ranges: Option<RangeList>,
     /// The delete checklist (Delete).
     pub delete: Option<DeleteDialog>,
     /// What the delete checklist chose, for `Command::Delete`.
@@ -450,6 +476,7 @@ impl App {
             help: None,
             settings: None,
             pager: None,
+            ranges: None,
             delete: None,
             deletions: Vec::new(),
             pick: None,
@@ -648,6 +675,12 @@ impl App {
         }
         if let Some(cursor) = self.settings {
             self.settings = self.settings_key(cursor, key);
+            return;
+        }
+        if let Some(mut list) = self.ranges.take() {
+            if self.ranges_key(&mut list, key) {
+                self.ranges = Some(list);
+            }
             return;
         }
         if let Some(scroll) = self.help {
@@ -925,6 +958,37 @@ impl App {
             _ => {}
         }
         Some(cursor)
+    }
+
+    /// A key while the range-diff list is open; false when it closes. Enter shows the pair
+    /// under the cursor: what differs for `!`, the commit for one on one side only.
+    fn ranges_key(&mut self, list: &mut RangeList, key: KeyEvent) -> bool {
+        let last = list.pairs.len().saturating_sub(1);
+        let page = self.height.max(2);
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Esc => return false,
+            KeyCode::Char('d') if ctrl => list.cursor = (list.cursor + page / 2).min(last),
+            KeyCode::Char('u') if ctrl => list.cursor = list.cursor.saturating_sub(page / 2),
+            KeyCode::Char('j') | KeyCode::Down => list.cursor = (list.cursor + 1).min(last),
+            KeyCode::Char('k') | KeyCode::Up => list.cursor = list.cursor.saturating_sub(1),
+            KeyCode::Char('g') | KeyCode::Home => list.cursor = 0,
+            KeyCode::Char('G') | KeyCode::End => list.cursor = last,
+            KeyCode::Enter | KeyCode::Char('l') => {
+                let Some(pair) = list.pairs.get(list.cursor) else { return true };
+                match (pair.mark, &pair.old, &pair.new) {
+                    ('!', Some(old), Some(new)) => {
+                        let title = format!("git range-diff {}: {} ! {}: {}", old.number, repo::short(old.oid), new.number, repo::short(new.oid));
+                        self.pager = Some(Pager::new(title, crate::ansi::to_lines(&pair.text)));
+                    }
+                    ('=', _, _) => self.message = Some("the same change in both ranges".into()),
+                    (_, Some(one), None) | (_, None, Some(one)) => self.command = Some(Command::Show(one.oid)),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        true
     }
 
     /// A key while the delete checklist is open; false when it closes. Enter with something
@@ -2160,6 +2224,34 @@ mod tests {
         assert_eq!(a.diff_tool, DiffTool::Diffnav);
         keys(&mut a, "st");
         assert_eq!((a.diff_tool, a.command.take()), (DiffTool::Difft, Some(Command::SaveState)));
+    }
+
+    #[test]
+    fn range_list_shows_a_pair() {
+        use crate::ops::{RangeCommit, RangePair};
+        let mut a = app(20, 10);
+        let id = |n: u8| git2::Oid::from_bytes(&[n; 20]).unwrap();
+        let side = |n: u8| Some(RangeCommit { number: n as usize, oid: id(n), subject: "s".into() });
+        let pair = |old, mark, new| RangePair { old, new, mark, text: format!("{mark} line\n    what differs") };
+        let pairs = vec![pair(side(1), '=', side(2)), pair(side(3), '!', side(4)), pair(side(5), '<', None), pair(None, '>', side(6))];
+        a.ranges = Some(RangeList::new("t".into(), pairs));
+
+        special(&mut a, KeyCode::Enter);
+        assert_eq!((a.command, a.message.take().as_deref()), (None, Some("the same change in both ranges")));
+        keys(&mut a, "j");
+        special(&mut a, KeyCode::Enter);
+        let pager = a.pager.as_ref().unwrap();
+        assert_eq!((pager.title.as_str(), pager.lines.len()), (format!("git range-diff 3: {} ! 4: {}", repo::short(id(3)), repo::short(id(4))).as_str(), 2));
+        keys(&mut a, "q");
+        assert!(a.pager.is_none() && a.ranges.is_some(), "q in the pager goes back to the list");
+        keys(&mut a, "j");
+        special(&mut a, KeyCode::Enter);
+        assert_eq!(a.command.take(), Some(Command::Show(id(5))), "only in the old range: the commit");
+        keys(&mut a, "jj");
+        special(&mut a, KeyCode::Enter);
+        assert_eq!(a.command.take(), Some(Command::Show(id(6))), "stops at the last");
+        keys(&mut a, "q");
+        assert!(a.ranges.is_none() && !a.quit, "q closes the list only");
     }
 
     #[test]
