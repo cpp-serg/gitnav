@@ -5,7 +5,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use crate::graph;
 use crate::matcher::{self, Mode};
 use crate::ops::{Deletion, DiffTool};
-use crate::repo::{self, History, MergeKind, View};
+use crate::repo::{self, History, MergeKind, RefKind, View};
 
 /// Columns moved by one `h` or `l`.
 const HSCROLL_STEP: usize = 8;
@@ -42,15 +42,26 @@ pub const HELP: &[(&str, &str)] = &[
     ("v", "start a range; v again marks it, from where it started"),
     ("Esc", "cancel the range, or clear the search highlight"),
     ("U", "clear all marks"),
+    ("", "Copying (in tmux through its paste buffer, else OSC 52)"),
+    ("yy", "the commit's hash, 10 characters"),
+    ("yb", "a branch at the commit; none: the nearest on each line up from it; several: pick one"),
+    ("yt", "a tag at the commit; several: pick one"),
+    ("ym", "the commit's whole message"),
+    ("", "Worktrees (at the commit; several: pick one)"),
+    ("cc", "quit into it: the shell goes there (needs the shell function: gitnav --help)"),
+    ("cn", "look at it: gitnav reloads there (its HEAD, its uncommitted changes)"),
+    ("cC", "quit and run claude -r there; when claude ends, the shell is there too"),
     ("", "Search and filter"),
     ("/", "search as you type; Enter keeps the place, Esc goes back"),
     ("n  N", "next, previous match"),
-    ("f", "show only matching commits, joined to their nearest matching ancestors"),
-    ("F", "clear the filter"),
+    ("ff", "show only matching commits, joined to their nearest matching ancestors"),
+    ("fw  fb  ft", "only commits with a worktree, a branch (local or remote), a tag: on, off"),
+    (" ", "several on: commits with any of them; with ff too: those that also match"),
+    ("F", "clear all filters"),
     ("a", "only the head and what it reaches: on, off"),
-    ("Ctrl-f", "in / and f: exact match (the default) or fuzzy"),
-    ("Ctrl-t", "in / and f: ignore case or match it"),
-    ("Up  Ctrl-u  Ctrl-w", "in / and f: previous query, clear, delete a word"),
+    ("Ctrl-f", "in / and ff: exact match (the default) or fuzzy"),
+    ("Ctrl-t", "in / and ff: ignore case or match it"),
+    ("Up  Ctrl-u  Ctrl-w", "in / and ff: previous query, clear, delete a word"),
     ("", "View"),
     ("@", "lay out around the commit as if it were HEAD; again: back to HEAD"),
     ("o", "switch order: topo, date, git-topo"),
@@ -84,6 +95,69 @@ pub enum Command {
     Delete,
     /// Save the choices that last from one run to the next (`App::diff_tool`).
     SaveState,
+    /// Copy `App::yank` to the clipboard.
+    Copy,
+    /// Copy a commit's whole message to the clipboard.
+    CopyMessage(git2::Oid),
+    /// Go to the worktree in `App::worktree` (`cc`, `cn`, `cC`).
+    Worktree(Go),
+}
+
+/// What to do with a worktree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Go {
+    /// Quit, leaving the shell there (through the shell function and `$GITNAV_CD_FILE`).
+    Cd,
+    /// Load the history from there.
+    Switch,
+    /// Quit and run `claude -r` there, leaving the shell there too when it ends.
+    Claude,
+}
+
+/// Which commits with refs the `fw`, `fb` and `ft` filters keep; none on: no such filter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RefFilter {
+    pub worktrees: bool,
+    pub branches: bool,
+    pub tags: bool,
+}
+
+impl RefFilter {
+    pub fn any(self) -> bool {
+        self.worktrees || self.branches || self.tags
+    }
+
+    /// The kinds that are on, for the status line.
+    pub fn names(self) -> Vec<&'static str> {
+        [(self.worktrees, "worktrees"), (self.branches, "branches"), (self.tags, "tags")]
+            .into_iter()
+            .filter_map(|(on, name)| on.then_some(name))
+            .collect()
+    }
+
+    /// Whether a commit with these refs passes; the working tree's row counts as a worktree.
+    fn keeps(self, worktree_row: bool, refs: &[repo::Decoration]) -> bool {
+        (self.worktrees && worktree_row)
+            || refs.iter().any(|d| match d.kind {
+                RefKind::Worktree => self.worktrees,
+                RefKind::Local | RefKind::Remote => self.branches,
+                RefKind::Head => self.branches && d.full.is_some(),
+                RefKind::Tag => self.tags,
+                RefKind::Other => false,
+            })
+    }
+}
+
+/// A short list to choose one entry from: what to copy (`yb`, `yt`) or which worktree to go
+/// to (`cc`, `cn`, `cC`), with several at hand.
+pub struct Pick {
+    pub title: String,
+    /// The text to copy or the worktree's path, and a note (for copying: where it was found,
+    /// empty at the cursor's commit).
+    pub items: Vec<(String, String)>,
+    pub cursor: usize,
+    /// None: copy the chosen text.
+    pub go: Option<Go>,
 }
 
 /// The checklist of branches and tags to delete at a commit.
@@ -258,6 +332,16 @@ pub struct App {
     pub delete: Option<DeleteDialog>,
     /// What the delete checklist chose, for `Command::Delete`.
     pub deletions: Vec<Deletion>,
+    /// The list to pick what to copy from (`yb`, `yt`).
+    pub pick: Option<Pick>,
+    /// What `Command::Copy` copies, and a note for the status line on where it came from.
+    pub yank: Option<(String, String)>,
+    /// The worktree `Command::Worktree` goes to.
+    pub worktree: Option<std::path::PathBuf>,
+    /// The `fw`, `fb` and `ft` filters.
+    pub ref_filter: RefFilter,
+    /// Run `claude -r` here once the TUI is gone (`cC`).
+    pub claude_in: Option<std::path::PathBuf>,
     /// What `d` shows a diff with.
     pub diff_tool: DiffTool,
     /// What each merge did, as far as worked out; kept across reloads (it never changes).
@@ -303,6 +387,11 @@ impl App {
             pager: None,
             delete: None,
             deletions: Vec::new(),
+            pick: None,
+            yank: None,
+            worktree: None,
+            ref_filter: RefFilter::default(),
+            claude_in: None,
             diff_tool: DiffTool::default(),
             merge_kinds: Default::default(),
             merges_asked: Default::default(),
@@ -480,6 +569,12 @@ impl App {
             }
             return;
         }
+        if let Some(mut pick) = self.pick.take() {
+            if self.pick_key(&mut pick, key) {
+                self.pick = Some(pick);
+            }
+            return;
+        }
         if let Some(mut pager) = self.pager.take() {
             if self.pager_key(&mut pager, key) {
                 self.pager = Some(pager);
@@ -535,9 +630,48 @@ impl App {
                 self.view.deleted = self.view.deleted.next();
                 self.reload = true;
             }
+            (Some('c'), KeyCode::Char(k @ ('c' | 'n' | 'C')), false) => {
+                let go = match k {
+                    'c' => Go::Cd,
+                    'n' => Go::Switch,
+                    _ => Go::Claude,
+                };
+                self.worktree_at(go);
+            }
+            (Some('f'), KeyCode::Char('f'), false) => {
+                self.open_prompt(PromptKind::Filter, self.filter.clone().unwrap_or_default())
+            }
+            (Some('f'), KeyCode::Char(k @ ('w' | 'b' | 't')), false) => {
+                let f = &mut self.ref_filter;
+                let on = match k {
+                    'w' => &mut f.worktrees,
+                    'b' => &mut f.branches,
+                    _ => &mut f.tags,
+                };
+                *on = !*on;
+                self.swap_rows(App::apply_filter);
+            }
+            (Some('y'), KeyCode::Char('y'), false) => match self.history.commits.get(self.cursor) {
+                Some(c) if c.is_worktree() => self.message = Some("the working tree has no hash".into()),
+                Some(c) => self.copy(c.oid.to_string()[..10].to_string(), String::new()),
+                None => {}
+            },
+            (Some('y'), KeyCode::Char('m'), false) => match self.history.commits.get(self.cursor) {
+                Some(c) if c.is_worktree() => self.message = Some("the working tree has no message".into()),
+                Some(c) => self.command = Some(Command::CopyMessage(c.oid)),
+                None => {}
+            },
+            (Some('y'), KeyCode::Char('b'), false) => {
+                let found = self.branches_for(self.cursor);
+                self.copy_one_of("branch", found);
+            }
+            (Some('y'), KeyCode::Char('t'), false) => {
+                let found = self.names_at(self.cursor, RefKind::Tag).into_iter().map(|t| (t, String::new())).collect();
+                self.copy_one_of("tag", found);
+            }
             (Some(_), _, _) => {}
 
-            (None, KeyCode::Char(c @ ('g' | 'z' | 's')), false) => {
+            (None, KeyCode::Char(c @ ('g' | 'z' | 's' | 'y' | 'c' | 'f')), false) => {
                 self.prefix = Some(c);
                 self.count = count;
             }
@@ -617,11 +751,10 @@ impl App {
                 }
             }
             (None, KeyCode::Char('/'), false) => self.open_prompt(PromptKind::Search, String::new()),
-            (None, KeyCode::Char('f'), false) => {
-                self.open_prompt(PromptKind::Filter, self.filter.clone().unwrap_or_default())
-            }
             (None, KeyCode::Char('F'), false) => {
-                if self.filter.take().is_some() {
+                let had = self.filter.take().is_some() || self.ref_filter.any();
+                self.ref_filter = RefFilter::default();
+                if had {
                     self.swap_rows(App::apply_filter);
                 }
             }
@@ -725,6 +858,148 @@ impl App {
             _ => {}
         }
         true
+    }
+
+    /// `cc`, `cn`, `cC`: the worktrees at the cursor's commit (the shown one on the working
+    /// tree's row); with several, a list to pick from.
+    fn worktree_at(&mut self, go: Go) {
+        let Some(c) = self.history.commits.get(self.cursor) else { return };
+        let found: Vec<(String, String)> = self
+            .history
+            .worktrees
+            .iter()
+            .filter(|w| if c.is_worktree() { w.current } else { w.head == c.oid })
+            .map(|w| {
+                let branch = w.branch.as_deref().map_or("detached", repo::short_ref);
+                let note = if w.current { format!("{branch}, shown now") } else { branch.to_string() };
+                (w.path.display().to_string(), note)
+            })
+            .collect();
+        match found.len() {
+            0 => self.message = Some(format!("no worktree at {}", c.short_id())),
+            1 => self.go_to(go, found[0].0.clone().into()),
+            _ => self.pick = Some(Pick { title: "Which worktree?".into(), items: found, cursor: 0, go: Some(go) }),
+        }
+    }
+
+    fn go_to(&mut self, go: Go, path: std::path::PathBuf) {
+        self.worktree = Some(path);
+        self.command = Some(Command::Worktree(go));
+    }
+
+    /// Hands `text` to the event loop to copy; `note` says where it was found, if not at the
+    /// cursor's commit.
+    fn copy(&mut self, text: String, note: String) {
+        self.yank = Some((text, note));
+        self.command = Some(Command::Copy);
+    }
+
+    /// Copies the one entry found, or opens the list to pick one from.
+    fn copy_one_of(&mut self, what: &str, mut found: Vec<(String, String)>) {
+        match found.len() {
+            0 => self.message = Some(format!("no {what} here")),
+            1 => {
+                let (text, note) = found.remove(0);
+                self.copy(text, note);
+            }
+            _ => self.pick = Some(Pick { title: format!("Copy which {what}?"), items: found, cursor: 0, go: None }),
+        }
+    }
+
+    /// The names of the branches (`RefKind::Local`, remote ones without the remote, the one
+    /// HEAD is on) or tags at a row, each once, `origin/HEAD` and the like left out.
+    fn names_at(&self, row: usize, kind: RefKind) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        for d in self.history.decorations.get(&row).into_iter().flatten() {
+            let Some(full) = d.full.as_deref() else { continue };
+            let name = match (kind, d.kind) {
+                (RefKind::Local, RefKind::Head | RefKind::Local) => full.strip_prefix("refs/heads/"),
+                (RefKind::Local, RefKind::Remote) => full
+                    .strip_prefix("refs/remotes/")
+                    .and_then(|r| r.split_once('/'))
+                    .map(|(_, branch)| branch)
+                    .filter(|&branch| branch != "HEAD"),
+                (RefKind::Tag, RefKind::Tag) => full.strip_prefix("refs/tags/"),
+                _ => None,
+            };
+            if let Some(name) = name
+                && !names.iter().any(|n| n == name)
+            {
+                names.push(name.to_string());
+            }
+        }
+        names
+    }
+
+    /// The branches for `yb`: those at the row (at HEAD for the working tree's row), else the
+    /// first ones met going up each line from it through its descendants, nearest first, each
+    /// with where it was found.
+    fn branches_for(&self, row: usize) -> Vec<(String, String)> {
+        let commits = &self.history.commits;
+        let Some(c) = commits.get(row) else { return Vec::new() };
+        let start = match c.parents.first() {
+            Some(&head) if c.is_worktree() => head,
+            _ => row,
+        };
+        let here = self.names_at(start, RefKind::Local);
+        if !here.is_empty() {
+            return here.into_iter().map(|n| (n, String::new())).collect();
+        }
+        // Children come before parents, so one pass upwards visits every descendant after
+        // its parents. `up[r]`: commits from the start along the shortest way, for rows the
+        // walk goes on through (a row with a branch ends its line).
+        let mut up: Vec<Option<usize>> = vec![None; start + 1];
+        up[start] = Some(0);
+        let mut found: Vec<(usize, usize, Vec<String>)> = Vec::new();
+        for r in (0..start).rev() {
+            let Some(d) = commits[r].parents.iter().filter_map(|&p| up.get(p).copied().flatten()).min() else { continue };
+            let names = self.names_at(r, RefKind::Local);
+            if names.is_empty() {
+                up[r] = Some(d + 1);
+            } else {
+                found.push((d + 1, r, names));
+            }
+        }
+        found.sort_by_key(|&(d, r, _)| (d, r));
+        let mut out: Vec<(String, String)> = Vec::new();
+        for (d, r, names) in found {
+            let note = format!("at {}, {d} up", commits[r].short_id());
+            for name in names {
+                if !out.iter().any(|(n, _)| *n == name) {
+                    out.push((name, note.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    /// A key while the copy list is open; false when it closes.
+    fn pick_key(&mut self, p: &mut Pick, key: KeyEvent) -> bool {
+        let chosen = match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => return false,
+            KeyCode::Char('j') | KeyCode::Down => {
+                p.cursor = (p.cursor + 1).min(p.items.len().saturating_sub(1));
+                return true;
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                p.cursor = p.cursor.saturating_sub(1);
+                return true;
+            }
+            KeyCode::Enter | KeyCode::Char('y') => p.cursor,
+            KeyCode::Char(d @ '1'..='9') => d as usize - '1' as usize,
+            _ => return true,
+        };
+        match (p.items.get(chosen), p.go) {
+            (Some((text, note)), None) => {
+                self.copy(text.clone(), note.clone());
+                false
+            }
+            (Some((path, _)), Some(go)) => {
+                self.go_to(go, path.into());
+                false
+            }
+            (None, _) => true,
+        }
     }
 
     /// A key while the pager is open; false when it closes the pager.
@@ -865,7 +1140,7 @@ impl App {
     /// Rebuilds the shown rows from all of them: the matching ones, joined up, or all.
     fn apply_filter(&mut self) {
         let all = self.base.take().unwrap_or_else(|| std::mem::take(&mut self.history));
-        if self.filter.is_none() && !self.head_only {
+        if self.filter.is_none() && !self.head_only && !self.ref_filter.any() {
             self.history = all;
             return;
         }
@@ -875,7 +1150,11 @@ impl App {
             Some(q) => matcher::find(q, &all.line(r), mode).is_some(),
             None => true,
         };
-        self.history = repo::simplify(&all, |r| in_history[r] && matches(r));
+        let refs = self.ref_filter;
+        let with_refs = |r: usize| {
+            !refs.any() || refs.keeps(all.commits[r].is_worktree(), all.decorations.get(&r).map_or(&[], Vec::as_slice))
+        };
+        self.history = repo::simplify(&all, |r| in_history[r] && with_refs(r) && matches(r));
         self.base = Some(all);
     }
 
@@ -1046,7 +1325,7 @@ mod tests {
                 deleted: false,
             })
             .collect();
-        History { commits, decorations: Default::default(), fingerprint: vec![], rebasing: false, head: Some(0) }
+        History { commits, head: Some(0), ..History::default() }
     }
 
     fn app(rows: usize, height: usize) -> App {
@@ -1217,6 +1496,115 @@ mod tests {
     }
 
     #[test]
+    fn y_copies_hash_message_branch_and_tag() {
+        use crate::repo::{Decoration, RefKind};
+        let mut a = app(7, 10);
+        // 0 feat ─╮  1 origin/other ─╮  both on 3; 2 is between 0 and 3.
+        for (row, parents) in [(0, vec![2]), (1, vec![3]), (2, vec![3])] {
+            a.history.commits[row].parents = parents;
+        }
+        let dec = |kind, name: &str, full: &str| Decoration { kind, name: name.into(), full: Some(full.into()) };
+        a.history.decorations.insert(0, vec![
+            dec(RefKind::Local, "feat", "refs/heads/feat"),
+            dec(RefKind::Remote, "origin/feat", "refs/remotes/origin/feat"),
+        ]);
+        a.history.decorations.insert(1, vec![
+            dec(RefKind::Remote, "origin/HEAD", "refs/remotes/origin/HEAD"),
+            dec(RefKind::Remote, "origin/other", "refs/remotes/origin/other"),
+        ]);
+        a.history.decorations.insert(3, vec![dec(RefKind::Tag, "tag: v1", "refs/tags/v1"), dec(RefKind::Tag, "tag: v2", "refs/tags/v2")]);
+        a.history.decorations.insert(4, vec![dec(RefKind::Head, "HEAD -> main", "refs/heads/main")]);
+        let oid = |a: &App, r: usize| a.history.commits[r].oid;
+        let copied = |a: &mut App| {
+            assert_eq!(a.command.take(), Some(Command::Copy));
+            a.yank.take().unwrap()
+        };
+
+        keys(&mut a, "1Gyy");
+        assert_eq!(copied(&mut a).0, oid(&a, 0).to_string()[..10]);
+        keys(&mut a, "ym");
+        assert_eq!(a.command.take(), Some(Command::CopyMessage(oid(&a, 0))));
+        keys(&mut a, "yb");
+        assert_eq!(copied(&mut a), ("feat".into(), String::new()), "the local and the remote one are the same name");
+
+        keys(&mut a, "5Gyb");
+        assert_eq!(copied(&mut a), ("main".into(), String::new()), "the branch HEAD is on");
+        keys(&mut a, "6Gyb");
+        assert_eq!(copied(&mut a), ("main".into(), format!("at {}, 1 up", a.history.commits[4].short_id())), "the walk stops at a branch");
+
+        keys(&mut a, "4Gyb");
+        let pick = a.pick.as_ref().expect("two lines up, two branches");
+        let short = |r: usize| a.history.commits[r].short_id();
+        assert_eq!(pick.items, [("other".into(), format!("at {}, 1 up", short(1))), ("feat".into(), format!("at {}, 2 up", short(0)))]);
+        keys(&mut a, "jj");
+        assert_eq!(a.cursor, 3, "the list takes the keys");
+        assert_eq!(a.pick.as_ref().unwrap().cursor, 1);
+        a.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(copied(&mut a).0, "feat");
+        assert!(a.pick.is_none());
+
+        keys(&mut a, "yt");
+        assert_eq!(a.pick.as_ref().unwrap().items.iter().map(|i| i.0.as_str()).collect::<Vec<_>>(), ["v1", "v2"]);
+        keys(&mut a, "2");
+        assert_eq!(copied(&mut a).0, "v2");
+        keys(&mut a, "yt");
+        a.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert!(a.pick.is_none() && a.command.is_none());
+        keys(&mut a, "kyt");
+        assert_eq!((a.command, a.message.as_deref()), (None, Some("no tag here")));
+    }
+
+    #[test]
+    fn fw_fb_ft_keep_commits_with_those_refs() {
+        use crate::repo::{Decoration, RefKind};
+        let mut a = titled(&["fix wt", "branch", "fix tag", "plain", "remote", "detached"]);
+        let dec = |kind, full: Option<&str>| Decoration { kind, name: String::new(), full: full.map(Into::into) };
+        a.history.decorations.insert(0, vec![dec(RefKind::Worktree, None)]);
+        a.history.decorations.insert(1, vec![dec(RefKind::Head, Some("refs/heads/main"))]);
+        a.history.decorations.insert(2, vec![dec(RefKind::Tag, Some("refs/tags/v1"))]);
+        a.history.decorations.insert(4, vec![dec(RefKind::Remote, Some("refs/remotes/origin/x"))]);
+        a.history.decorations.insert(5, vec![dec(RefKind::Head, None)]);
+        let shown = |a: &App| a.history.commits.iter().map(|c| c.summary.clone()).collect::<Vec<_>>();
+
+        keys(&mut a, "fw");
+        assert_eq!(shown(&a), ["fix wt"]);
+        keys(&mut a, "fb");
+        assert_eq!(shown(&a), ["fix wt", "branch", "remote"], "either; a detached HEAD is no branch");
+        keys(&mut a, "fwft");
+        assert_eq!(shown(&a), ["branch", "fix tag", "remote"]);
+        keys(&mut a, "fffix");
+        special(&mut a, KeyCode::Enter);
+        assert_eq!(shown(&a), ["fix tag"], "and the text filter too");
+        keys(&mut a, "F");
+        assert_eq!((a.len(), a.filter.as_deref(), a.ref_filter.any()), (6, None, false));
+    }
+
+    #[test]
+    fn c_goes_to_the_worktrees_at_the_commit() {
+        use crate::repo::Worktree;
+        let mut a = app(4, 10);
+        let wt = |a: &App, row: usize, path: &str, current: bool| Worktree {
+            name: path.into(),
+            head: a.history.commits[row].oid,
+            current,
+            main: false,
+            path: path.into(),
+            branch: Some(format!("refs/heads/b{row}")),
+        };
+        a.history.worktrees = vec![wt(&a, 0, "/r", true), wt(&a, 2, "/r/x", false), wt(&a, 2, "/r/y", false)];
+
+        keys(&mut a, "cn");
+        assert_eq!((a.command.take(), a.worktree.take()), (Some(Command::Worktree(Go::Switch)), Some("/r".into())));
+        keys(&mut a, "jcc");
+        assert_eq!((a.command, a.message.as_deref()), (None, Some(format!("no worktree at {}", a.history.commits[1].short_id())).as_deref()));
+        keys(&mut a, "jcC");
+        let pick = a.pick.as_ref().expect("two worktrees");
+        assert_eq!(pick.items, [("/r/x".into(), "b2".into()), ("/r/y".into(), "b2".into())]);
+        keys(&mut a, "2");
+        assert_eq!((a.command.take(), a.worktree.take()), (Some(Command::Worktree(Go::Claude)), Some("/r/y".into())));
+    }
+
+    #[test]
     fn x_hides_refs_of_the_selection() {
         use crate::repo::{Decoration, RefKind};
         let mut a = app(10, 10);
@@ -1355,7 +1743,7 @@ mod tests {
     fn filter_keeps_matching_commits_joined() {
         let subjects = ["fix a", "other", "fix b", "more", "base fix"];
         let mut a = titled(&subjects);
-        keys(&mut a, "ffix");
+        keys(&mut a, "fffix");
         assert_eq!(a.len(), 3);
         assert_eq!(a.total(), 5);
         let rows: Vec<&str> = a.history.commits.iter().map(|c| c.summary.as_str()).collect();
@@ -1364,7 +1752,7 @@ mod tests {
         special(&mut a, KeyCode::Enter);
 
         // The prompt starts with the current filter; Esc puts it back as it was.
-        keys(&mut a, "f");
+        keys(&mut a, "ff");
         assert_eq!(a.prompt.as_ref().unwrap().input, "fix");
         keys(&mut a, " b");
         assert_eq!(a.len(), 1);

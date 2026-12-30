@@ -77,8 +77,9 @@ Data flows one way: `config::Settings` → `repo::load(path, &View)` → `App` �
   and `main.rs` acts on them. Two layers of state:
   - `View` (order, deleted, hidden refs, refs-only, chosen head, first-parent) changes what
     `repo::load` produces, so changing it reloads.
-  - The search, text filter (`filter`) and head-only are applied in `App` from `base` (the
-    loaded history) without reloading.
+  - The search, text filter (`filter`, `ff`), the ref filters (`ref_filter`: `fw` `fb` `ft`,
+    any of them kept, and the text filter on top) and head-only are applied in `App` from
+    `base` (the loaded history) without reloading.
 
   `swap_rows` keeps the cursor, marks and visual anchor on the same commits across any change of
   rows. `offset` is a row but `height` is screen lines, and a row can take several: scrolling
@@ -109,6 +110,15 @@ Data flows one way: `config::Settings` → `repo::load(path, &View)` → `App` �
   winning (`--hide` patterns add up). A new option needs a `--x`/`--no-x` pair in `Cli`, a
   kebab-case key in `FileConfig` (unknown keys are rejected), the `View` field, and a line in
   `after_help`.
+- **`clip.rs`**: copying (`y` keys, `yy` a 10-character hash; `App` sets `Command::Copy` or
+  `CopyMessage`, `main.rs` copies). In tmux through `tmux load-buffer -w -` (tmux's default
+  `set-clipboard external` drops a program's own OSC 52), else OSC 52 to the terminal. `yb` with no branch at the
+  commit takes the first branch on each line up through its descendants (`App::branches_for`).
+- **Worktree keys** (`cc` `cn` `cC`, `Command::Worktree(Go)`, from `History::worktrees`):
+  `cn` reloads from that worktree (`run` keeps the path mutable). `cc` writes the directory to
+  `$GITNAV_CD_FILE` and quits; the shell function in `--help` (also in devenv's
+  `functions/git.zsh`) then `cd`s there. `cC` does the same and `exec`s `claude -r` there after
+  the TUI is gone, so the shell function goes there when claude ends.
 - **`state.rs`**: what the TUI keeps from one run to the next (the diff tool), in
   `$XDG_STATE_HOME/gitnav/state.toml`, which gitnav writes itself; the config file stays the
   user's.

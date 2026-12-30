@@ -230,6 +230,8 @@ pub struct History {
     pub rebasing: bool,
     /// The row HEAD points at.
     pub head: Option<usize>,
+    /// The repository's working trees, the one shown included.
+    pub worktrees: Vec<Worktree>,
 }
 
 /// Loads what `git log --all --exclude='refs/prefetch/*'` would show, in the requested order,
@@ -382,6 +384,7 @@ pub fn load(path: &Path, view: &View) -> Result<History> {
         commits,
         fingerprint,
         rebasing: crate::ops::rebase_in_progress(path),
+        worktrees,
     };
     if view.refs_only {
         let keep = view.head.and_then(|h| index.get(&h).copied());
@@ -463,6 +466,7 @@ pub fn simplify(history: &History, keep: impl Fn(usize) -> bool) -> History {
         fingerprint: history.fingerprint.clone(),
         rebasing: history.rebasing,
         head: history.head.filter(|&h| kept[h]).map(|h| new_row[h]),
+        worktrees: history.worktrees.clone(),
     }
 }
 
@@ -1112,7 +1116,7 @@ mod tests {
             .iter()
             .map(|&n| (row(n), vec![Decoration { kind: RefKind::Tag, name: n.into(), full: None }]))
             .collect();
-        History { commits, decorations, fingerprint: vec![], rebasing: false, head: None }
+        History { commits, decorations, head: None, ..History::default() }
     }
 
     /// Each row as "name: parents".

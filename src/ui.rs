@@ -6,7 +6,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 
-use crate::app::{App, DeleteDialog, Dialog, HELP, Prompt, PromptKind};
+use crate::app::{App, DeleteDialog, Dialog, HELP, Pick, Prompt, PromptKind};
 use crate::ops::Deletion;
 use crate::matcher;
 use crate::repo::{MergeKind, RefKind};
@@ -117,6 +117,53 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if let Some(dialog) = &app.delete {
         draw_delete(frame, dialog);
     }
+    if let Some(pick) = &app.pick {
+        draw_pick(frame, pick);
+    }
+}
+
+/// The list to pick what to copy from: numbered, with where each was found, scrolled to keep
+/// the cursor in view.
+fn draw_pick(frame: &mut Frame, pick: &Pick) {
+    let name_width = pick.items.iter().map(|(t, _)| t.chars().count()).max().unwrap_or(0);
+    let lines: Vec<Line> = pick
+        .items
+        .iter()
+        .enumerate()
+        .map(|(i, (text, note))| {
+            let number = if i < 9 { format!(" {} ", i + 1) } else { "   ".into() };
+            let line = Line::from(vec![
+                Span::styled(number, Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+                Span::styled(format!("{text:<name_width$}"), Style::new().add_modifier(Modifier::BOLD)),
+                Span::styled(if note.is_empty() { String::new() } else { format!("  {note}") }, Style::new().fg(Color::Gray)),
+            ]);
+            if i == pick.cursor { line.style(Style::new().bg(CURSOR_BG)) } else { line }
+        })
+        .collect();
+    let hint = " j k move  Enter copy  1-9 copy that one  Esc cancel ";
+    let width = lines
+        .iter()
+        .map(Line::width)
+        .chain([hint.chars().count() + 2, pick.title.chars().count() + 4])
+        .max()
+        .unwrap_or(0) as u16
+        + 2;
+    let area = frame.area();
+    let height = (lines.len() as u16 + 2).min(area.height);
+    let popup = Rect {
+        x: area.width.saturating_sub(width) / 2,
+        y: area.height.saturating_sub(height) / 2,
+        width: width.min(area.width),
+        height,
+    };
+    let inner = height.saturating_sub(2).max(1) as usize;
+    let scroll = pick.cursor.saturating_sub(inner - 1) as u16;
+    let block = Block::bordered()
+        .title(format!(" {} ", pick.title))
+        .title_bottom(Line::from(hint).right_aligned())
+        .border_style(Style::new().fg(Color::Cyan));
+    frame.render_widget(Clear, popup);
+    frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)).block(block), popup);
 }
 
 /// The key list in a bordered popup over the commits, scrolled when it does not fit.
@@ -545,7 +592,13 @@ fn status_line(app: &App, width: usize) -> Line<'_> {
         left += "  first parent";
     }
     if let Some(q) = &app.filter {
-        left += &format!("  filter: {q} ({} of {})", app.len(), app.total());
+        left += &format!("  filter: {q}");
+    }
+    if app.ref_filter.any() {
+        left += &format!("  only: {}", app.ref_filter.names().join(", "));
+    }
+    if app.filter.is_some() || app.ref_filter.any() {
+        left += &format!(" ({} of {})", app.len(), app.total());
     }
     if let Some(q) = &app.search {
         left += &format!("  /{q} ({})", app.search_hits);

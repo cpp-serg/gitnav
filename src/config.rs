@@ -25,7 +25,13 @@ const DEFAULT_INTERVAL: u64 = 5;
                   (command-line options separated by spaces), then from the command line; \
                   later ones win.\n\nConfig file: $XDG_CONFIG_HOME/gitnav/config.toml \
                   (~/.config/gitnav/config.toml), with the keys order = \"topo\"|\"date\", \
-                  deleted = \"hide\"|\"reflog\"|\"all\", watch = true|false, watch-interval = SECS."
+                  deleted = \"hide\"|\"reflog\"|\"all\", watch = true|false, watch-interval = SECS.\n\n\
+                  cc (and cC, once claude ends) leave the shell in a worktree. A program cannot \
+                  change its shell's directory, so it needs a shell function that names a file \
+                  in $GITNAV_CD_FILE and goes to the directory gitnav writes there (zsh, bash):\n\n\
+                  gitnav() {\n    local f; f=$(mktemp) || return\n    \
+                  GITNAV_CD_FILE=$f command gitnav \"$@\"\n    local ret=$? dir=$(<\"$f\")\n    \
+                  rm -f -- \"$f\"\n    [[ -n $dir && -d $dir ]] && cd -- \"$dir\"\n    return $ret\n}"
 )]
 struct Cli {
     /// Repository to show [default: the current directory]

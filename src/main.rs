@@ -1,5 +1,6 @@
 mod ansi;
 mod app;
+mod clip;
 mod config;
 mod graph;
 mod matcher;
@@ -10,7 +11,8 @@ mod state;
 mod ui;
 
 use std::io::Write;
-use std::path::Path;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -22,7 +24,7 @@ use ratatui::crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 
-use app::{App, Command, Dialog};
+use app::{App, Command, Dialog, Go};
 use ops::{Change, DiffTool, PullOutcome};
 use config::Settings;
 
@@ -37,7 +39,24 @@ fn main() -> Result<()> {
     let mut terminal = ratatui::init();
     let result = run(&mut terminal, &mut app, &settings.path);
     ratatui::restore();
-    result
+    result?;
+    if let Some(dir) = app.claude_in {
+        // gitnav's process becomes claude's: when claude ends, the shell is back.
+        let e = std::process::Command::new("claude").arg("-r").current_dir(&dir).env_remove(CD_FILE).exec();
+        anyhow::bail!("claude -r in {}: {e}", dir.display());
+    }
+    Ok(())
+}
+
+/// Where the shell function wants the directory to go to on quitting (`cc`, `cC`).
+const CD_FILE: &str = "GITNAV_CD_FILE";
+
+/// Asks the shell function to go to `dir` once gitnav ends; false when gitnav was not
+/// started through it.
+fn leave_shell_in(dir: &Path) -> Result<bool> {
+    let Some(file) = std::env::var_os(CD_FILE).filter(|f| !f.is_empty()) else { return Ok(false) };
+    std::fs::write(&file, dir.as_os_str().as_encoded_bytes())?;
+    Ok(true)
 }
 
 /// How often the loop looks for answers while merges are being worked out.
@@ -63,7 +82,10 @@ fn merge_worker(path: &Path) -> (mpsc::Sender<git2::Oid>, mpsc::Receiver<(git2::
 
 fn run(terminal: &mut DefaultTerminal, app: &mut App, path: &Path) -> Result<()> {
     let mut next_check = Instant::now() + app.interval;
+    // The worktrees share their objects, so the merge worker stays on the first one.
     let (ask, answers) = merge_worker(path);
+    let mut path = path.to_path_buf();
+    let path = &mut path;
     while !app.quit {
         terminal.draw(|frame| ui::draw(frame, app))?;
         // Only the merges on screen, now that the screen's rows are known.
@@ -121,10 +143,35 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App, path: &Path) -> Result<()>
 fn run_command(
     terminal: &mut DefaultTerminal,
     app: &mut App,
-    path: &Path,
+    path: &mut PathBuf,
     command: Command,
 ) -> Result<()> {
     match command {
+        Command::Worktree(go) => {
+            let Some(dir) = app.worktree.take() else { return Ok(()) };
+            match go {
+                Go::Switch => {
+                    *path = dir;
+                    // Its HEAD is the head now; go there, as at startup.
+                    app.view.head = None;
+                    app.head_to_top = true;
+                    let note = format!("now in {}", path.display());
+                    reload(app, path, &note);
+                }
+                Go::Cd => match leave_shell_in(&dir) {
+                    Ok(true) => app.quit = true,
+                    Ok(false) => app.message = Some(format!("cc needs the gitnav shell function, which sets ${CD_FILE} (gitnav --help)")),
+                    Err(e) => app.message = Some(format!("cc: {e:#}")),
+                },
+                Go::Claude => match leave_shell_in(&dir) {
+                    Ok(_) => {
+                        app.claude_in = Some(dir);
+                        app.quit = true;
+                    }
+                    Err(e) => app.message = Some(format!("cC: {e:#}")),
+                },
+            }
+        }
         Command::Pull if ops::rebase_in_progress(path) => {
             app.dialog = Some(rebase_dialog(
                 "A rebase is in progress",
@@ -259,6 +306,19 @@ fn run_command(
             }
             app.message = Some(note);
         }
+        Command::Copy => {
+            if let Some((text, note)) = app.yank.take() {
+                copy(app, &text, &note);
+            }
+        }
+        Command::CopyMessage(oid) => {
+            let message = git2::Repository::discover(path)
+                .and_then(|r| r.find_commit(oid).map(|c| String::from_utf8_lossy(c.message_bytes()).trim_end().to_string()));
+            match message {
+                Ok(text) => copy(app, &text, ""),
+                Err(e) => app.message = Some(format!("{e}")),
+            }
+        }
         Command::AbortRebase => {
             app.message = Some(match ops::abort_rebase(path) {
                 Ok(()) => "rebase aborted".into(),
@@ -268,6 +328,23 @@ fn run_command(
         }
     }
     Ok(())
+}
+
+/// Copies `text` to the clipboard and says on the status line what went: its first line,
+/// shortened, and `note` (where it was found) if any.
+fn copy(app: &mut App, text: &str, note: &str) {
+    const SHOWN: usize = 50;
+    let first = text.lines().next().unwrap_or_default();
+    let mut shown: String = first.chars().take(SHOWN).collect();
+    if first.chars().count() > SHOWN || text.lines().nth(1).is_some() {
+        shown += "…";
+    }
+    let note = if note.is_empty() { String::new() } else { format!(" ({note})") };
+    app.message = Some(match clip::copy(text) {
+        Ok(clip::Route::Tmux) => format!("copied: {shown}{note}"),
+        Ok(clip::Route::Osc52) => format!("copied by OSC 52: {shown}{note}"),
+        Err(e) => format!("copy failed: {e:#}"),
+    });
 }
 
 fn rebase_dialog(title: &str, note: &str, files: Vec<String>) -> Dialog {
