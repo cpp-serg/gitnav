@@ -295,6 +295,16 @@ fn run_command(
             Ok((from, to)) => show(terminal, app, path, Change::Between(from, to))?,
             Err(e) => app.message = Some(format!("{e:#}")),
         },
+        Command::RangeDiff(first, second) => {
+            let shown = ops::diff_order(path, first.0, second.0).and_then(|(from, _)| {
+                let (old, new) = if from == first.0 { (first, second) } else { (second, first) };
+                ops::range_diff(path, old, new, app.width)
+            });
+            match shown {
+                Ok((title, text)) => app.pager = Some(app::Pager::new(title, ansi::to_lines(&text))),
+                Err(e) => app.message = Some(format!("{e:#}")),
+            }
+        }
         Command::SaveState => {
             let tool = app.diff_tool;
             let mut note = format!("diff tool: {}", tool.name());
@@ -376,7 +386,7 @@ fn outside_tui<T>(terminal: &mut DefaultTerminal, f: impl FnOnce() -> T) -> Resu
     Ok(result)
 }
 
-/// Enter and `d`: `change` in the chosen tool, or in git if that is missing.
+/// Enter and `dd`: `change` in the chosen tool, or in git if that is missing.
 fn show(terminal: &mut DefaultTerminal, app: &mut App, path: &Path, change: Change) -> Result<()> {
     let change = match change.resolve(path) {
         Ok(change) => change,

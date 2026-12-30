@@ -273,6 +273,52 @@ pub fn resolution(path: &Path, merge: git2::Oid, tool: DiffTool, width: usize) -
     Ok(Some(format!("{header}\n{resolution}")))
 }
 
+/// `dr`: the commits of range `new` against those of range `old` (`git range-diff`), each given
+/// as its top and bottom commit; with its title. A range is `BOTTOM^..TOP`, everything TOP
+/// reaches that BOTTOM's first parent does not, so BOTTOM must be TOP or one of its ancestors;
+/// one commit is `C^!`, which a root commit cannot be. Coloured text `width` wide, through git:
+/// no diff tool reads a diff of diffs. range-diff leaves merges out, so a merge alone is passed
+/// with `--diff-merges` (git 2.48 and later), compared against its first parent. A creation
+/// factor that high pairs commits whatever they are, rather than showing one gone and the
+/// other new when they share little.
+pub fn range_diff(path: &Path, old: (git2::Oid, git2::Oid), new: (git2::Oid, git2::Oid), width: usize) -> Result<(String, String)> {
+    let repo = Repository::discover(path)?;
+    let mut merge = false;
+    let mut spec = |(top, bottom): (git2::Oid, git2::Oid)| -> Result<(String, String)> {
+        if is_worktree(top) || is_worktree(bottom) {
+            bail!("dr compares commits: the working tree is none");
+        }
+        let parents = parents(path, bottom)?.len();
+        if parents == 0 {
+            bail!("{} is a root commit: a range cannot start there", short(bottom));
+        }
+        if top == bottom {
+            merge |= parents > 1;
+            return Ok((format!("{top}^!"), format!("{}^!", short(top))));
+        }
+        if !repo.graph_descendant_of(top, bottom)? {
+            bail!("{} does not lead to {}: the rows are not one range", short(top), short(bottom));
+        }
+        Ok((format!("{bottom}^..{top}"), format!("{}^..{}", short(bottom), short(top))))
+    };
+    let (old, old_short) = spec(old)?;
+    let (new, new_short) = spec(new)?;
+    let dir = workdir_or_gitdir(path)?;
+    let mut args: Vec<String> = vec!["range-diff".into(), "--creation-factor=1000".into()];
+    if merge {
+        args.push("--diff-merges=first-parent".into());
+    }
+    args.extend([old, new]);
+    let text = render(&dir, args, DiffTool::Git, width).map_err(|e| {
+        if merge && format!("{e:#}").contains("diff-merges") {
+            anyhow::anyhow!("comparing merges needs git 2.48 or later (git range-diff --diff-merges)")
+        } else {
+            e
+        }
+    })?;
+    Ok((format!("git range-diff {old_short} {new_short}"), text))
+}
+
 /// `change` piped into diffnav, which has the terminal until it quits: run it with the terminal
 /// handed over. A merge shows against its first parent.
 pub fn diffnav(path: &Path, change: Change) -> Result<()> {
@@ -307,7 +353,7 @@ pub fn diffnav(path: &Path, change: Change) -> Result<()> {
     Ok(())
 }
 
-/// What Enter and `d` show a change with.
+/// What Enter and `dd` show a change with.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DiffTool {
@@ -828,6 +874,52 @@ mod tests {
         };
         assert!(run(old, new).contains("\n+new line\n"));
         assert!(run(new, old).contains("\n-new line\n"));
+    }
+
+    #[test]
+    fn range_diff_compares_two_ranges() {
+        let (_tmp, mine, _theirs) = setup();
+        let rev = |r: &str| git2::Oid::from_str(git(&mine, &["rev-parse", r]).trim()).unwrap();
+        let base = rev("HEAD");
+        let commit = |file: &str, text: &str| {
+            std::fs::write(mine.join(file), text).unwrap();
+            git(&mine, &["add", file]);
+            git(&mine, &["commit", "-q", "-m", &format!("grow {file}")]);
+            rev("HEAD")
+        };
+        // The same two commits twice, the second time on another parent, as a rebase leaves
+        // them, and with a line more in g.
+        let (old1, old2) = (commit("f", "x\n"), commit("g", "x\n"));
+        git(&mine, &["checkout", "-q", "-b", "again", &base.to_string()]);
+        commit("h", "other\n");
+        let (new1, new2) = (commit("f", "x\n"), commit("g", "x\ny\n"));
+        let one = |c| (c, c);
+
+        let (title, text) = range_diff(&mine, (old2, old1), (new2, new1), 100).unwrap();
+        let text = plain(&text);
+        assert_eq!(title, format!("git range-diff {}^..{} {}^..{}", short(old1), short(old2), short(new1), short(new2)));
+        assert!(text.starts_with(&format!("1:  {} = 1:  {} grow f", short(old1), short(new1))), "{text}");
+        assert!(text.contains(&format!("2:  {} ! 2:  {} grow g", short(old2), short(new2))), "{text}");
+        assert!(text.contains("\n    ++y\n"), "the line the new change adds: {text}");
+
+        let (title, text) = range_diff(&mine, one(old2), one(new2), 100).unwrap();
+        assert_eq!(title, format!("git range-diff {}^! {}^!", short(old2), short(new2)));
+        assert!(plain(&text).starts_with(&format!("1:  {} ! 1:  {} grow g", short(old2), short(new2))));
+
+        let fails = |old, new| format!("{:#}", range_diff(&mine, old, new, 100).unwrap_err());
+        assert!(fails(one(base), one(new2)).contains("root commit"));
+        assert!(fails((old2, new1), one(new2)).contains("not one range"));
+        assert!(fails(one(old2), one(crate::repo::worktree_id())).contains("working tree"));
+
+        // Two merges, each bringing in one of the two: compared against their first parents.
+        let merge = |branch: &str, of: git2::Oid| {
+            git(&mine, &["checkout", "-q", "-b", branch, &base.to_string()]);
+            git(&mine, &["merge", "-q", "--no-ff", "-m", "take it", &of.to_string()]);
+            rev("HEAD")
+        };
+        let (m1, m2) = (merge("m1", old2), merge("m2", new2));
+        let text = plain(&range_diff(&mine, one(m1), one(m2), 100).unwrap().1);
+        assert!(text.contains("\n    ++y\n"), "{text}");
     }
 
     #[test]

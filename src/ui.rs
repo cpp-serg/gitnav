@@ -6,8 +6,8 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 
-use crate::app::{App, DeleteDialog, Dialog, HELP, Pick, Prompt, PromptKind};
-use crate::ops::Deletion;
+use crate::app::{App, DeleteDialog, Dialog, HELP, Pick, Prompt, PromptKind, Setting};
+use crate::ops::{Deletion, DiffTool};
 use crate::matcher;
 use crate::repo::{MergeKind, RefKind};
 
@@ -120,6 +120,46 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if let Some(pick) = &app.pick {
         draw_pick(frame, pick);
     }
+    if let Some(cursor) = app.settings {
+        draw_settings(frame, app, cursor);
+    }
+}
+
+/// The settings dialog (`ss`): each setting's key, name and value, the cursor on one.
+fn draw_settings(frame: &mut Frame, app: &App, cursor: usize) {
+    let label_width = Setting::ALL.iter().map(|s| s.label().len()).max().unwrap_or(0);
+    let lines: Vec<Line> = Setting::ALL
+        .iter()
+        .enumerate()
+        .map(|(i, &setting)| {
+            let mut spans = vec![
+                Span::styled(format!(" {} ", setting.key()), Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+                Span::raw(format!(" {:<label_width$}  ", setting.label())),
+                Span::styled(app.setting(setting), Style::new().add_modifier(Modifier::BOLD)),
+            ];
+            if setting == Setting::Tool && !app.diff_tool.available() {
+                spans.push(Span::styled(format!("  not installed: {} instead", DiffTool::Git.name()), Style::new().fg(Color::Gray)));
+            }
+            let line = Line::from(spans);
+            if i == cursor { line.style(Style::new().bg(CURSOR_BG)) } else { line }
+        })
+        .collect();
+    let hint = " j k move  Enter change  o d t … change that one  Esc close ";
+    let width = lines.iter().map(Line::width).chain([hint.chars().count() + 2]).max().unwrap_or(0) as u16 + 2;
+    let area = frame.area();
+    let height = (lines.len() as u16 + 2).min(area.height);
+    let popup = Rect {
+        x: area.width.saturating_sub(width) / 2,
+        y: area.height.saturating_sub(height) / 2,
+        width: width.min(area.width),
+        height,
+    };
+    let block = Block::bordered()
+        .title(" Settings ")
+        .title_bottom(Line::from(hint).right_aligned())
+        .border_style(Style::new().fg(Color::Cyan));
+    frame.render_widget(Clear, popup);
+    frame.render_widget(Paragraph::new(lines).block(block), popup);
 }
 
 /// The list to pick what to copy from: numbered, with where each was found, scrolled to keep
@@ -625,6 +665,11 @@ fn status_line(app: &App, width: usize) -> Line<'_> {
         app.view.deleted.name(),
         watch
     );
+    if app.prefix == Some('s') {
+        // What the second key changes, with the values now.
+        let settings: Vec<String> = Setting::ALL.iter().map(|&s| format!("{} {}", s.key(), app.setting(s))).collect();
+        right = format!("{}  s all", settings.join("  "));
+    }
     if let Some(m) = &app.message {
         right = format!("{m}  |  {right}");
     }
@@ -668,6 +713,15 @@ mod tests {
 
     fn text(line: &Line) -> String {
         line.spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    #[test]
+    fn s_lists_the_settings_on_the_status_line() {
+        let mut a = app();
+        assert!(!text(&status_line(&a, 200)).contains("o topo"));
+        a.prefix = Some('s');
+        let shown = text(&status_line(&a, 200));
+        assert!(shown.contains("o topo  d hide  t diffnav  p off  r off  w off  h hide (none set)  s all"), "{shown}");
     }
 
     #[test]

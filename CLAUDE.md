@@ -78,11 +78,13 @@ Data flows one way: `config::Settings` → `repo::load(path, &View)` → `App` �
   - `View` (order, deleted, hidden refs, refs-only, chosen head, first-parent) changes what
     `repo::load` produces, so changing it reloads.
   - The search, text filter (`filter`, `ff`), the ref filters (`ref_filter`: `fw` `fb` `ft`,
-    any of them kept, and the text filter on top) and head-only are applied in `App` from
+    any of them kept, and the text filter on top) and head-only (`fa`) are applied in `App` from
     `base` (the loaded history) without reloading.
 
   `swap_rows` keeps the cursor, marks and visual anchor on the same commits across any change of
-  rows. `offset` is a row but `height` is screen lines, and a row can take several: scrolling
+  rows. Settings (`app::Setting`: order, deleted, tool, first-parent, refs-only, watch, hidden
+  refs) are `s` and a key each, listed on the status line after `s`, and all in the `ss` dialog;
+  `App::change` is the one place that changes them. `offset` is a row but `height` is screen lines, and a row can take several: scrolling
   goes through `shown_from`, `top_for` and `bottom`. `relayout` computes the spine and heavy set
   and calls `graph::layout`. `HELP` is the one key table: add a key's line there along with its
   handler.
@@ -93,12 +95,15 @@ Data flows one way: `config::Settings` → `repo::load(path, &View)` → `App` �
 - **`ops.rs`** is the only place that runs the git CLI at runtime: pull with autostash and rebase,
   and rebase abort (libgit2 has no equivalent with git's credential handling; `main.rs` leaves the
   alternate screen while they run so git can prompt), a `Change` (one commit as `git show`, or two
-  as `git diff`) for Enter and `d`, and deleting branches and tags locally and on remotes
-  (Delete). A change goes to the `DiffTool` chosen with `D`: diffnav (run outside the TUI),
+  as `git diff`) for Enter and `dd`, and deleting branches and tags locally and on remotes
+  (Delete). A change goes to the `DiffTool` chosen with `st`: diffnav (run outside the TUI),
   difftastic as git's external diff, or git through its configured pager; the last two land in
   `app::Pager`, with colours that `ansi.rs` turns into styled lines. A tool not on `PATH` falls
-  back to git. `d` diffs from an ancestor to its descendant, else from the second selected commit
-  to the first (`diff_order`). Linked worktrees at the commit are entries of their own
+  back to git. `dd` diffs from an ancestor to its descendant, else from the second selected commit
+  to the first (`diff_order`). `dr` compares two ranges (`range_diff`, `git range-diff`, always
+  through git): the selected rows split into runs of adjacent rows (`App::selected_runs`), each
+  `BOTTOM^..TOP` (one commit `C^!`), or one run and the cursor's commit; `dd` does the same for two
+  runs when one is longer than a commit. Linked worktrees at the commit are entries of their own
   (`Deletion::Worktree`, `git worktree remove --force`); a branch checked out in one goes only
   with it, so ticking the branch ticks the worktree and unticking the worktree unticks the branch,
   and worktrees are removed first. Ticked worktrees bring a second question; uncommitted tracked

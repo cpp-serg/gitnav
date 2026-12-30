@@ -11,7 +11,7 @@ use crate::ops::DiffTool;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct State {
-    /// What `d` shows a diff with (`D` switches it).
+    /// What `dd` shows a diff with (`st` switches it).
     pub diff_tool: DiffTool,
 }
 

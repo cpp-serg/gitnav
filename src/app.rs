@@ -25,13 +25,15 @@ pub const HELP: &[(&str, &str)] = &[
     ("zz  zt  zb", "put the cursor row at the centre, top, bottom"),
     ("h l  ← →", "scroll sideways"),
     ("0", "scroll back to the left edge"),
-    ("Enter", "show the commit in the tool D chose; with commits selected: as d, the cursor's counted in"),
+    ("Enter", "show the commit in the tool st chose; with commits selected: as dd, the cursor's counted in"),
     (" ", "in the view: j k, Ctrl-d Ctrl-u, Space, gg G scroll; q Esc Enter close"),
     ("m", "on a merge: only what was done by hand beyond the automatic merge (--remerge-diff)"),
     ("Delete", "delete branches and tags at the commit, here or on remotes: a checklist"),
-    ("d", "diff two selected commits, or the one selected and the cursor's; none: as Enter"),
+    ("dd", "diff two selected commits, or the one selected and the cursor's; none: as Enter"),
     (" ", "from an ancestor to its descendant, else from the second selected to the first"),
-    ("D", "tool for Enter and d: diffnav, difft, git (kept for later runs; missing: git)"),
+    (" ", "two runs of selected rows, one of them longer than a commit: as dr"),
+    ("dr", "compare two ranges (git range-diff): two runs of selected rows, or one and the cursor's"),
+    (" ", "a run is BOTTOM^..TOP, a single commit C^!; say, a branch before and after a rebase"),
     ("", "Merges, as worked out for those on screen"),
     ("⊙", "could have been a fast-forward: the merge only shows the branch (--no-ff)"),
     ("⊕", "both sides had changes; exactly what merging them gives"),
@@ -57,20 +59,23 @@ pub const HELP: &[(&str, &str)] = &[
     ("ff", "show only matching commits, joined to their nearest matching ancestors"),
     ("fw  fb  ft", "only commits with a worktree, a branch (local or remote), a tag: on, off"),
     (" ", "several on: commits with any of them; with ff too: those that also match"),
+    ("fa", "only the head and what it reaches: on, off"),
     ("F", "clear all filters"),
-    ("a", "only the head and what it reaches: on, off"),
     ("Ctrl-f", "in / and ff: exact match (the default) or fuzzy"),
     ("Ctrl-t", "in / and ff: ignore case or match it"),
     ("Up  Ctrl-u  Ctrl-w", "in / and ff: previous query, clear, delete a word"),
+    ("", "Settings (s and a key; the status line lists them after s)"),
+    ("ss", "all of them in a dialog"),
+    ("so", "order: topo, date, git-topo"),
+    ("sd", "deleted commits: hide, reflog, all"),
+    ("st", "tool for Enter and dd: diffnav, difft, git (kept for later runs; missing: git)"),
+    ("sp", "first parents only; merges show as ◆━┄ with the count they brought in: on, off"),
+    ("sr", "only commits with refs, joined to their nearest such ancestors: on, off"),
+    ("sw", "watch the repository for changes: on, off"),
+    ("sh", "the refs hidden with x or --hide: hide, show again"),
     ("", "View"),
     ("@", "lay out around the commit as if it were HEAD; again: back to HEAD"),
-    ("o", "switch order: topo, date, git-topo"),
-    ("sd", "deleted commits: hide, reflog, all"),
     ("x", "hide the refs on the commit (or the marked ones) and what only they reach"),
-    ("X", "hidden refs: hide, show again"),
-    ("^", "first parents only; merges show as ◆━┄ with the count they brought in: on, off"),
-    ("r", "only commits with refs, joined to their nearest such ancestors: on, off"),
-    ("w", "watch the repository for changes: on, off"),
     ("p", "pull: git pull --rebase --autostash; on a conflict, abort or leave the rebase"),
     ("R", "reload now"),
     ("?", "this help (j k scroll it; ?, Esc or q close it)"),
@@ -87,6 +92,10 @@ pub enum Command {
     /// The diff between two commits, given in the order they were selected; `main.rs` picks
     /// the direction (`ops::diff_order`).
     Diff(git2::Oid, git2::Oid),
+    /// The commits of one range against those of another (`git range-diff`), each range as its
+    /// top and bottom commit (the same for one commit), in the order they were selected;
+    /// `main.rs` picks the direction from the tops as for `Diff`.
+    RangeDiff((git2::Oid, git2::Oid), (git2::Oid, git2::Oid)),
     /// What a merge has beyond the automatic merge of its parents (`git show --remerge-diff`).
     Resolution(git2::Oid),
     /// Find the branches and tags at a commit that could be deleted, and ask which.
@@ -101,6 +110,59 @@ pub enum Command {
     CopyMessage(git2::Oid),
     /// Go to the worktree in `App::worktree` (`cc`, `cn`, `cC`).
     Worktree(Go),
+}
+
+/// What `s` and a key change, and the `ss` dialog lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Setting {
+    Order,
+    Deleted,
+    Tool,
+    FirstParent,
+    RefsOnly,
+    Watch,
+    Hidden,
+}
+
+impl Setting {
+    pub const ALL: [Setting; 7] = [
+        Setting::Order,
+        Setting::Deleted,
+        Setting::Tool,
+        Setting::FirstParent,
+        Setting::RefsOnly,
+        Setting::Watch,
+        Setting::Hidden,
+    ];
+
+    /// The key after `s`, and in the dialog.
+    pub fn key(self) -> char {
+        match self {
+            Setting::Order => 'o',
+            Setting::Deleted => 'd',
+            Setting::Tool => 't',
+            Setting::FirstParent => 'p',
+            Setting::RefsOnly => 'r',
+            Setting::Watch => 'w',
+            Setting::Hidden => 'h',
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Setting::Order => "order",
+            Setting::Deleted => "deleted commits",
+            Setting::Tool => "diff tool",
+            Setting::FirstParent => "first parents only",
+            Setting::RefsOnly => "refs only",
+            Setting::Watch => "watch",
+            Setting::Hidden => "hidden refs",
+        }
+    }
+
+    fn of_key(key: char) -> Option<Setting> {
+        Setting::ALL.into_iter().find(|s| s.key() == key)
+    }
 }
 
 /// What to do with a worktree.
@@ -314,7 +376,7 @@ pub struct App {
     pub search_hits: usize,
     /// The active filter; `history` then holds only matching commits, `base` all of them.
     pub filter: Option<String>,
-    /// Show only the layout head and what it reaches (`a`).
+    /// Show only the layout head and what it reaches (`fa`).
     pub head_only: bool,
     base: Option<History>,
     pub match_mode: Mode,
@@ -326,6 +388,8 @@ pub struct App {
     center_cursor: bool,
     /// The help popup's scroll position, while it is open.
     pub help: Option<usize>,
+    /// The settings dialog's cursor, while it is open (`ss`).
+    pub settings: Option<usize>,
     /// A commit's contents shown over the graph (Enter).
     pub pager: Option<Pager>,
     /// The delete checklist (Delete).
@@ -342,7 +406,7 @@ pub struct App {
     pub ref_filter: RefFilter,
     /// Run `claude -r` here once the TUI is gone (`cC`).
     pub claude_in: Option<std::path::PathBuf>,
-    /// What `d` shows a diff with.
+    /// What `dd` shows a diff with.
     pub diff_tool: DiffTool,
     /// What each merge did, as far as worked out; kept across reloads (it never changes).
     pub merge_kinds: std::collections::HashMap<git2::Oid, MergeKind>,
@@ -384,6 +448,7 @@ impl App {
             match_mode: Mode::default(),
             last_query: Default::default(),
             help: None,
+            settings: None,
             pager: None,
             delete: None,
             deletions: Vec::new(),
@@ -581,6 +646,10 @@ impl App {
             }
             return;
         }
+        if let Some(cursor) = self.settings {
+            self.settings = self.settings_key(cursor, key);
+            return;
+        }
         if let Some(scroll) = self.help {
             // The popup takes all keys until it is closed.
             self.help = match key.code {
@@ -626,10 +695,8 @@ impl App {
             (Some('z'), KeyCode::Char('b'), false) => {
                 self.offset = self.top_for(self.cursor, self.height.saturating_sub(1))
             }
-            (Some('s'), KeyCode::Char('d'), false) => {
-                self.view.deleted = self.view.deleted.next();
-                self.reload = true;
-            }
+            (Some('s'), KeyCode::Char('s'), false) => self.settings = Some(0),
+            (Some('s'), KeyCode::Char(k), false) if let Some(setting) = Setting::of_key(k) => self.change(setting),
             (Some('c'), KeyCode::Char(k @ ('c' | 'n' | 'C')), false) => {
                 let go = match k {
                     'c' => Go::Cd,
@@ -640,6 +707,13 @@ impl App {
             }
             (Some('f'), KeyCode::Char('f'), false) => {
                 self.open_prompt(PromptKind::Filter, self.filter.clone().unwrap_or_default())
+            }
+            (Some('f'), KeyCode::Char('a'), false) => {
+                self.head_only = !self.head_only;
+                self.swap_rows(App::apply_filter);
+                if self.head_only && self.head_row.is_some() {
+                    self.message = Some(format!("{} commits in the head's history", self.len()));
+                }
             }
             (Some('f'), KeyCode::Char(k @ ('w' | 'b' | 't')), false) => {
                 let f = &mut self.ref_filter;
@@ -669,9 +743,14 @@ impl App {
                 let found = self.names_at(self.cursor, RefKind::Tag).into_iter().map(|t| (t, String::new())).collect();
                 self.copy_one_of("tag", found);
             }
+            (Some('d'), KeyCode::Char('d'), false) => match self.selected_runs(false) {
+                runs if runs.len() == 2 && runs.iter().any(|r| r.len() > 1) => self.range_diff_of(&runs),
+                _ => self.diff_selected(false),
+            },
+            (Some('d'), KeyCode::Char('r'), false) => self.range_diff_selected(),
             (Some(_), _, _) => {}
 
-            (None, KeyCode::Char(c @ ('g' | 'z' | 's' | 'y' | 'c' | 'f')), false) => {
+            (None, KeyCode::Char(c @ ('g' | 'z' | 's' | 'y' | 'c' | 'f' | 'd')), false) => {
                 self.prefix = Some(c);
                 self.count = count;
             }
@@ -752,17 +831,11 @@ impl App {
             }
             (None, KeyCode::Char('/'), false) => self.open_prompt(PromptKind::Search, String::new()),
             (None, KeyCode::Char('F'), false) => {
-                let had = self.filter.take().is_some() || self.ref_filter.any();
+                let had = self.filter.take().is_some() || self.ref_filter.any() || self.head_only;
                 self.ref_filter = RefFilter::default();
+                self.head_only = false;
                 if had {
                     self.swap_rows(App::apply_filter);
-                }
-            }
-            (None, KeyCode::Char('a'), false) => {
-                self.head_only = !self.head_only;
-                self.swap_rows(App::apply_filter);
-                if self.head_only && self.head_row.is_some() {
-                    self.message = Some(format!("{} commits in the head's history", self.len()));
                 }
             }
             (None, KeyCode::Char('n'), false) => self.next_match(true),
@@ -778,37 +851,80 @@ impl App {
             },
             (None, KeyCode::Enter, false) => self.diff_selected(true),
             (None, KeyCode::Char('?'), false) => self.help = Some(0),
-            (None, KeyCode::Char('w'), false) => self.watch = !self.watch,
-            (None, KeyCode::Char('^'), false) => {
-                self.view.first_parent = !self.view.first_parent;
-                self.reload = true;
-            }
-            (None, KeyCode::Char('r'), false) => {
-                self.view.refs_only = !self.view.refs_only;
-                self.reload = true;
-            }
-            (None, KeyCode::Char('o'), false) => {
-                self.view.order = self.view.order.next();
-                self.reload = true;
-            }
             (None, KeyCode::Char('x'), false) => self.hide_selected_refs(),
-            (None, KeyCode::Char('X'), false) => {
-                self.view.hiding = !self.view.hiding;
-                self.reload = true;
-            }
-            (None, KeyCode::Char('d'), false) => self.diff_selected(false),
             (None, KeyCode::Char('m'), false) => match self.history.commits.get(self.cursor) {
                 Some(c) if c.merge => self.command = Some(Command::Resolution(c.oid)),
                 Some(_) => self.message = Some("m: not a merge".into()),
                 None => {}
             },
-            (None, KeyCode::Char('D'), false) => {
-                self.diff_tool = self.diff_tool.next();
-                self.command = Some(Command::SaveState);
-            }
             _ => {}
         }
         self.clamp();
+    }
+
+    /// A setting's value as the status line and the dialog show it.
+    pub fn setting(&self, setting: Setting) -> String {
+        let on_off = |on: bool| if on { "on" } else { "off" }.to_string();
+        match setting {
+            Setting::Order => self.view.order.name().into(),
+            Setting::Deleted => self.view.deleted.name().into(),
+            Setting::Tool => self.diff_tool.name().into(),
+            Setting::FirstParent => on_off(self.view.first_parent),
+            Setting::RefsOnly => on_off(self.view.refs_only),
+            Setting::Watch if self.watch => format!("every {}s", self.interval.as_secs()),
+            Setting::Watch => "off".into(),
+            Setting::Hidden => {
+                let what = if self.view.hiding { "hide" } else { "show" };
+                match self.view.hide.len() {
+                    0 => format!("{what} (none set)"),
+                    n => format!("{what} ({n})"),
+                }
+            }
+        }
+    }
+
+    /// Moves a setting to its next value; those that change what is loaded reload.
+    fn change(&mut self, setting: Setting) {
+        let view = &mut self.view;
+        match setting {
+            Setting::Order => view.order = view.order.next(),
+            Setting::Deleted => view.deleted = view.deleted.next(),
+            Setting::FirstParent => view.first_parent = !view.first_parent,
+            Setting::RefsOnly => view.refs_only = !view.refs_only,
+            Setting::Hidden => view.hiding = !view.hiding,
+            Setting::Tool => {
+                self.diff_tool = self.diff_tool.next();
+                self.command = Some(Command::SaveState);
+                return;
+            }
+            Setting::Watch => {
+                self.watch = !self.watch;
+                return;
+            }
+        }
+        self.reload = true;
+    }
+
+    /// A key while the settings dialog is open, its cursor on `cursor`; the cursor after it,
+    /// none when it closes. A setting's own key changes it, as `s` and the key does.
+    fn settings_key(&mut self, cursor: usize, key: KeyEvent) -> Option<usize> {
+        let last = Setting::ALL.len() - 1;
+        match key.code {
+            KeyCode::Char('q' | 's') | KeyCode::Esc => return None,
+            KeyCode::Char('j') | KeyCode::Down => return Some((cursor + 1).min(last)),
+            KeyCode::Char('k') | KeyCode::Up => return Some(cursor.saturating_sub(1)),
+            KeyCode::Char('g') | KeyCode::Home => return Some(0),
+            KeyCode::Char('G') | KeyCode::End => return Some(last),
+            KeyCode::Enter | KeyCode::Char(' ' | 'l') | KeyCode::Right => self.change(Setting::ALL[cursor]),
+            KeyCode::Char(k) => {
+                if let Some(i) = Setting::ALL.iter().position(|s| s.key() == k) {
+                    self.change(Setting::ALL[i]);
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        Some(cursor)
     }
 
     /// A key while the delete checklist is open; false when it closes. Enter with something
@@ -1219,19 +1335,12 @@ impl App {
         }
     }
 
-    /// `d` and Enter: diffs the two selected commits, or the one selected and the cursor's
+    /// `dd` and Enter: diffs the two selected commits, or the one selected and the cursor's
     /// (selected first); with none selected, or only the cursor's, shows the cursor's commit.
     /// Enter (`with_cursor`) counts the cursor's commit as selected, after the others.
     fn diff_selected(&mut self, with_cursor: bool) {
         let Some(cursor) = self.history.commits.get(self.cursor).map(|c| c.oid) else { return };
-        let mut rows = match self.visual {
-            Some(anchor) => self.visual_rows(anchor),
-            None => self.marks.clone(),
-        };
-        if with_cursor && !rows.contains(&self.cursor) {
-            rows.push(self.cursor);
-        }
-        let oids: Vec<_> = rows.iter().filter_map(|&r| self.history.commits.get(r)).map(|c| c.oid).collect();
+        let oids = self.selected_oids(with_cursor);
         self.command = match *oids.as_slice() {
             [] => Some(Command::Show(cursor)),
             [one] if one == cursor => Some(Command::Show(cursor)),
@@ -1243,6 +1352,61 @@ impl App {
                 None
             }
         };
+    }
+
+    /// The selected rows (marks and the visual range) as runs of adjacent rows, the run
+    /// selected first first. With `with_cursor`, one run and the cursor's row outside it make
+    /// two, the cursor's second.
+    fn selected_runs(&self, with_cursor: bool) -> Vec<Vec<usize>> {
+        let mut selected = self.marks.clone();
+        if let Some(anchor) = self.visual {
+            selected.extend(self.visual_rows(anchor).into_iter().filter(|r| !self.marks.contains(r)));
+        }
+        let mut rows: Vec<usize> = selected.iter().copied().filter(|&r| r < self.len()).collect();
+        rows.sort_unstable();
+        rows.dedup();
+        let mut runs: Vec<Vec<usize>> = Vec::new();
+        for r in rows {
+            match runs.last_mut() {
+                Some(run) if run.last() == Some(&(r - 1)) => run.push(r),
+                _ => runs.push(vec![r]),
+            }
+        }
+        let when = |run: &Vec<usize>| run.iter().filter_map(|r| selected.iter().position(|s| s == r)).min();
+        runs.sort_by_key(when);
+        if with_cursor && runs.len() == 1 && !runs[0].contains(&self.cursor) && self.cursor < self.len() {
+            runs.push(vec![self.cursor]);
+        }
+        runs
+    }
+
+    /// `dr`: the two runs `selected_runs` finds, the cursor's counted in, compared as ranges.
+    fn range_diff_selected(&mut self) {
+        let runs = self.selected_runs(true);
+        match runs.len() {
+            2 => self.range_diff_of(&runs),
+            0 | 1 => self.message = Some("dr compares two ranges: select one (v or Space) and another, or put the cursor on a commit".into()),
+            n => self.message = Some(format!("dr compares two ranges; {n} runs of rows are selected")),
+        }
+    }
+
+    /// `Command::RangeDiff` for two runs of rows, each from its top row to its bottom row.
+    fn range_diff_of(&mut self, runs: &[Vec<usize>]) {
+        let ends = |run: &Vec<usize>| (self.history.commits[run[0]].oid, self.history.commits[run[run.len() - 1]].oid);
+        self.command = Some(Command::RangeDiff(ends(&runs[0]), ends(&runs[1])));
+    }
+
+    /// The commits selected, in the order they were selected: the visual range, else the
+    /// marks, with the cursor's added at the end if `with_cursor`.
+    fn selected_oids(&self, with_cursor: bool) -> Vec<git2::Oid> {
+        let mut rows = match self.visual {
+            Some(anchor) => self.visual_rows(anchor),
+            None => self.marks.clone(),
+        };
+        if with_cursor && !rows.contains(&self.cursor) {
+            rows.push(self.cursor);
+        }
+        rows.iter().filter_map(|&r| self.history.commits.get(r)).map(|c| c.oid).collect()
     }
 
     /// `x`: adds the refs on the selected commits to the hidden ones (a detached HEAD stays),
@@ -1625,7 +1789,7 @@ mod tests {
         assert!(a.reload);
 
         a.reload = false;
-        keys(&mut a, "X");
+        keys(&mut a, "sh");
         assert!(!a.view.hiding && a.reload);
         keys(&mut a, "U5Gx");
         assert!(a.view.hiding, "x switches hiding back on");
@@ -1861,6 +2025,43 @@ mod tests {
     }
 
     #[test]
+    fn settings_by_key_and_in_the_dialog() {
+        let mut a = app(20, 10);
+        keys(&mut a, "o^rwX");
+        assert!(!a.reload && !a.watch && a.view.hiding, "no longer keys of their own");
+
+        keys(&mut a, "so");
+        assert_eq!((a.view.order, a.reload), (crate::order::Order::Date, true));
+        a.reload = false;
+        keys(&mut a, "spsr");
+        assert!(a.view.first_parent && a.view.refs_only && a.reload);
+        a.reload = false;
+        keys(&mut a, "sw");
+        assert!(a.watch && !a.reload, "watching needs no reload");
+        assert_eq!(a.setting(Setting::Watch), "every 5s");
+        keys(&mut a, "sh");
+        assert_eq!(a.setting(Setting::Hidden), "show (none set)");
+
+        // The dialog: j k move, Enter changes the one under the cursor, a key its own.
+        a.reload = false;
+        keys(&mut a, "ss");
+        assert_eq!(a.settings, Some(0));
+        keys(&mut a, "jjj");
+        special(&mut a, KeyCode::Enter);
+        assert_eq!((a.settings, a.view.first_parent, a.reload), (Some(3), false, true));
+        keys(&mut a, "w");
+        assert_eq!((a.settings, a.watch), (Some(5), false), "the key moves the cursor there");
+        keys(&mut a, "t");
+        assert_eq!((a.diff_tool, a.command.take()), (DiffTool::Difft, Some(Command::SaveState)));
+        keys(&mut a, "jjjjj");
+        assert_eq!(a.settings, Some(6), "stops at the last");
+        keys(&mut a, "q");
+        assert!(a.settings.is_none() && !a.quit, "q only closes the dialog");
+        keys(&mut a, "sss");
+        assert!(a.settings.is_none(), "s closes it as well");
+    }
+
+    #[test]
     fn a_shows_only_the_head_history() {
         // Rows: 0 on 2 (a newer tip), 1 on 2 (the head), 2 on 4, 3 on 4 (another branch),
         // 4 the root. The head reaches 1, 2 and 4.
@@ -1873,42 +2074,44 @@ mod tests {
         h.head = Some(1);
         let mut a = App::new(h, View::default());
         a.height = 10;
-        keys(&mut a, "a");
+        keys(&mut a, "fa");
         let ids: Vec<u8> = a.history.commits.iter().map(|c| c.oid.as_bytes()[0]).collect();
         assert_eq!(ids, [1, 2, 4]);
         assert_eq!(a.history.commits[0].parents, [1], "edges stay as they were");
         assert_eq!((a.total(), a.head_row), (5, Some(0)));
-        keys(&mut a, "a");
+        keys(&mut a, "fa");
         assert_eq!(a.len(), 5);
+        keys(&mut a, "faF");
+        assert_eq!((a.len(), a.head_only), (5, false), "F clears it too");
     }
 
     #[test]
-    fn sd_cycles_deleted_and_d_diffs_against_selection_order() {
+    fn sd_cycles_deleted_and_dd_diffs_against_selection_order() {
         let mut a = app(20, 10);
         keys(&mut a, "sd");
         assert_eq!((a.view.deleted, a.reload), (repo::Deleted::Reflog, true));
         let oid = |a: &App, r: usize| a.history.commits[r].oid;
 
         // Nothing selected: the cursor's commit, as Enter shows it.
-        keys(&mut a, "4Gd");
+        keys(&mut a, "4Gdd");
         assert_eq!(a.command.take(), Some(Command::Show(oid(&a, 3))));
         // One marked: it and the cursor's, the marked one first.
-        keys(&mut a, "8G 3Gd");
+        keys(&mut a, "8G 3Gdd");
         assert_eq!(a.command.take(), Some(Command::Diff(oid(&a, 7), oid(&a, 2))));
         // Only the cursor's own commit marked: as Enter.
-        keys(&mut a, "U5G kd");
+        keys(&mut a, "U5G kdd");
         assert_eq!(a.command.take(), Some(Command::Show(oid(&a, 4))));
         // Marked 8, then 3: in that order (main.rs picks the direction).
-        keys(&mut a, "U8G 3G d");
+        keys(&mut a, "U8G 3G dd");
         assert_eq!(a.command.take(), Some(Command::Diff(oid(&a, 7), oid(&a, 2))));
         assert_eq!(a.marks, vec![7, 2]);
         // A third mark: no diff.
-        keys(&mut a, "5G d");
+        keys(&mut a, "5G dd");
         assert_eq!(a.command, None);
         assert!(a.message.is_some());
 
         // A visual range of two, from where it started.
-        keys(&mut a, "U6Gvkd");
+        keys(&mut a, "U6Gvkdd");
         assert_eq!(a.command.take(), Some(Command::Diff(oid(&a, 5), oid(&a, 4))));
 
         // Enter counts the cursor's commit as selected.
@@ -1927,9 +2130,35 @@ mod tests {
         assert_eq!(a.command.take(), Some(Command::Diff(oid(&a, 7), oid(&a, 2))), "the cursor's is marked already");
         keys(&mut a, "U");
 
-        // D switches the tool and asks for it to be saved.
+        // dr compares two runs of selected rows, or one and the cursor's commit.
+        let one = |a: &App, r: usize| (oid(a, r), oid(a, r));
+        keys(&mut a, "7Gdr");
+        assert_eq!(a.command.take(), None, "the cursor's alone");
+        assert!(a.message.take().is_some_and(|m| m.contains("select one")));
+        keys(&mut a, "7G 2Gdr");
+        assert_eq!(a.command.take(), Some(Command::RangeDiff(one(&a, 6), one(&a, 1))));
+        keys(&mut a, "U8Gv10Gv2Gv3Gdr");
+        assert_eq!(a.command.take(), Some(Command::RangeDiff((oid(&a, 7), oid(&a, 9)), (oid(&a, 1), oid(&a, 2)))), "first selected first, the active visual range counted");
+        keys(&mut a, "vU8Gv10Gv5Gdr");
+        assert_eq!(a.command.take(), Some(Command::RangeDiff((oid(&a, 7), oid(&a, 9)), one(&a, 4))), "a run and the cursor's");
+        keys(&mut a, "9Gdr");
+        assert!(a.command.take().is_none() && a.message.take().is_some_and(|m| m.contains("select one")), "the cursor inside the run");
+        keys(&mut a, "2G 4G dr");
+        assert!(a.command.take().is_none() && a.message.take().is_some_and(|m| m.contains("3 runs")));
+        keys(&mut a, "U");
+
+        // dd: two runs, one longer than a commit, as dr; two single commits stay a diff.
+        keys(&mut a, "8Gv10Gv2G 9G");
+        assert_eq!(a.marks, [7, 8, 9, 1], "the cursor's on the run");
+        keys(&mut a, "dd");
+        assert_eq!(a.command.take(), Some(Command::RangeDiff((oid(&a, 7), oid(&a, 9)), one(&a, 1))));
+        keys(&mut a, "U8G 2Gdd");
+        assert_eq!(a.command.take(), Some(Command::Diff(oid(&a, 7), oid(&a, 1))));
+        keys(&mut a, "U");
+
+        // st switches the tool and asks for it to be saved.
         assert_eq!(a.diff_tool, DiffTool::Diffnav);
-        keys(&mut a, "D");
+        keys(&mut a, "st");
         assert_eq!((a.diff_tool, a.command.take()), (DiffTool::Difft, Some(Command::SaveState)));
     }
 
