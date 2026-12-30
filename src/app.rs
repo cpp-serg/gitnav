@@ -31,8 +31,9 @@ pub const HELP: &[(&str, &str)] = &[
     ("Delete", "delete branches and tags at the commit, here or on remotes: a checklist"),
     ("dd", "diff two selected commits, or the one selected and the cursor's; none: as Enter"),
     (" ", "from an ancestor to its descendant, else from the second selected to the first"),
-    (" ", "two runs of selected rows, one of them longer than a commit: as dr"),
-    ("dr", "compare two ranges (git range-diff): two runs of selected rows, or one and the cursor's"),
+    (" ", "two runs of selected rows, or one and the cursor elsewhere, one longer than a commit: as dr"),
+    ("dr", "compare two ranges (git range-diff): two runs of selected rows, or one and as many rows"),
+    (" ", "from the cursor down"),
     (" ", "a run is BOTTOM^..TOP, a single commit C^!; say, a branch before and after a rebase"),
     (" ", "lists the pairs: = same, ! changed, < only old, > only new; Enter: what differs, or the commit"),
     (" ", "two single commits: what differs, straight away"),
@@ -776,7 +777,7 @@ impl App {
                 let found = self.names_at(self.cursor, RefKind::Tag).into_iter().map(|t| (t, String::new())).collect();
                 self.copy_one_of("tag", found);
             }
-            (Some('d'), KeyCode::Char('d'), false) => match self.selected_runs(false) {
+            (Some('d'), KeyCode::Char('d'), false) => match self.selected_runs(true) {
                 runs if runs.len() == 2 && runs.iter().any(|r| r.len() > 1) => self.range_diff_of(&runs),
                 _ => self.diff_selected(false),
             },
@@ -1419,8 +1420,9 @@ impl App {
     }
 
     /// The selected rows (marks and the visual range) as runs of adjacent rows, the run
-    /// selected first first. With `with_cursor`, one run and the cursor's row outside it make
-    /// two, the cursor's second.
+    /// selected first first. With `with_cursor`, one run and the cursor outside it make two:
+    /// the second as many rows from the cursor down (fewer at the end), unless they would run
+    /// into the first.
     fn selected_runs(&self, with_cursor: bool) -> Vec<Vec<usize>> {
         let mut selected = self.marks.clone();
         if let Some(anchor) = self.visual {
@@ -1439,7 +1441,10 @@ impl App {
         let when = |run: &Vec<usize>| run.iter().filter_map(|r| selected.iter().position(|s| s == r)).min();
         runs.sort_by_key(when);
         if with_cursor && runs.len() == 1 && !runs[0].contains(&self.cursor) && self.cursor < self.len() {
-            runs.push(vec![self.cursor]);
+            let below: Vec<usize> = (self.cursor..(self.cursor + runs[0].len()).min(self.len())).collect();
+            if !below.contains(&runs[0][0]) {
+                runs.push(below);
+            }
         }
         runs
     }
@@ -1449,6 +1454,9 @@ impl App {
         let runs = self.selected_runs(true);
         match runs.len() {
             2 => self.range_diff_of(&runs),
+            1 if !runs[0].contains(&self.cursor) => {
+                self.message = Some(format!("{} rows from the cursor down would run into the selected ones", runs[0].len()))
+            }
             0 | 1 => self.message = Some("dr compares two ranges: select one (v or Space) and another, or put the cursor on a commit".into()),
             n => self.message = Some(format!("dr compares two ranges; {n} runs of rows are selected")),
         }
@@ -2204,7 +2212,13 @@ mod tests {
         keys(&mut a, "U8Gv10Gv2Gv3Gdr");
         assert_eq!(a.command.take(), Some(Command::RangeDiff((oid(&a, 7), oid(&a, 9)), (oid(&a, 1), oid(&a, 2)))), "first selected first, the active visual range counted");
         keys(&mut a, "vU8Gv10Gv5Gdr");
-        assert_eq!(a.command.take(), Some(Command::RangeDiff((oid(&a, 7), oid(&a, 9)), one(&a, 4))), "a run and the cursor's");
+        assert_eq!(a.command.take(), Some(Command::RangeDiff((oid(&a, 7), oid(&a, 9)), (oid(&a, 4), oid(&a, 6)))), "a run and as many rows from the cursor");
+        keys(&mut a, "7Gdr");
+        assert!(a.command.take().is_none() && a.message.take().is_some_and(|m| m.contains("3 rows from the cursor down would run into")));
+        keys(&mut a, "19Gdr");
+        assert_eq!(a.command.take(), Some(Command::RangeDiff((oid(&a, 7), oid(&a, 9)), (oid(&a, 18), oid(&a, 19)))), "fewer at the end");
+        keys(&mut a, "2Gdd");
+        assert_eq!(a.command.take(), Some(Command::RangeDiff((oid(&a, 7), oid(&a, 9)), (oid(&a, 1), oid(&a, 3)))), "dd too");
         keys(&mut a, "9Gdr");
         assert!(a.command.take().is_none() && a.message.take().is_some_and(|m| m.contains("select one")), "the cursor inside the run");
         keys(&mut a, "2G 4G dr");

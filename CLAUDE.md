@@ -102,8 +102,8 @@ Data flows one way: `config::Settings` → `repo::load(path, &View)` → `App` �
   back to git. `dd` diffs from an ancestor to its descendant, else from the second selected commit
   to the first (`diff_order`). `dr` compares two ranges (`range_diff`, `git range-diff`, always
   through git): the selected rows split into runs of adjacent rows (`App::selected_runs`), each
-  `BOTTOM^..TOP` (one commit `C^!`), or one run and the cursor's commit; `dd` does the same for two
-  runs when one is longer than a commit. git's output is split into `RangePair`s at the lines
+  `BOTTOM^..TOP` (one commit `C^!`), or one run and as many rows from the cursor down; `dd` does
+  the same when one run is longer than a commit. git's output is split into `RangePair`s at the lines
   that start at the left edge (full ids from `--abbrev=40`); ranges open `app::RangeList`, one
   pair a line side by side, and Enter shows a `!` pair's own part in the pager over it (`q` goes
   back), or the commit of a pair with one side; two single commits go straight to the pager. Linked worktrees at the commit are entries of their own
